@@ -290,7 +290,7 @@ export class RoomModel {
   /** hooks: { planeAdded(rec), planeRemoved(rec) } — for visualization. */
   constructor(hooks = {}) {
     this.hooks = hooks;
-    this.nav = new NavGrid({ cell: 0.15, radius: 0.25 });
+    this.nav = new NavGrid({ cell: 0.15, radius: 0.18 });
     this.planes = new Map();   // XRPlane → record
     this.meshes = new Map();   // XRMesh → record
     this.reset();
