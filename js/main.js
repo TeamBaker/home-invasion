@@ -708,6 +708,7 @@ let receiverMatStruct = null;   // structure class: never blurred   // SHINE THR
 const lightProxies = new Map();  // source mesh → { recv, cast, stamp }
 let proxyStamp = 0;
 let visFrameStamp = 0;
+const _thruHidden = [];          // reused per frame (no per-frame allocation)
 
 // Settings panel (Y button / Tab)
 let settingsPanelOpen = false;
@@ -1348,23 +1349,19 @@ function createFlashlight() {
     polygonOffsetUnits: 4,
   });
   const res = FLASH.shadowRes;
-  shadowRT = new THREE.WebGLRenderTarget(res, res, {
-    depthBuffer: true,
-    stencilBuffer: false,
-    generateMipmaps: false,
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
-  });
   // Visibility render target for per-pixel flashlight visibility
+  // No depth attachment: every receiver material has depthWrite:false, so a cleared
+  // depth buffer here only ever passes the test — it was 2×4 MB of clears/stores
+  // per frame for an identical result.
   visRT = new THREE.WebGLRenderTarget(1024, 1024, {
-    depthBuffer: true,
+    depthBuffer: false,
     stencilBuffer: false,
     generateMipmaps: false,
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
   });
   visRT2 = new THREE.WebGLRenderTarget(1024, 1024, {
-    depthBuffer: true,
+    depthBuffer: false,
     stencilBuffer: false,
     generateMipmaps: false,
     minFilter: THREE.LinearFilter,
@@ -1520,8 +1517,11 @@ function createFlashlight() {
         // which one applies, so the blur can be scoped to the dynamic mesh.
         vec2 uv = vec2(mod(gl_FragCoord.x, uHalfW), gl_FragCoord.y) / vec2(uHalfW, uBufH);
         float isRight = step(uHalfW, gl_FragCoord.x);
-        vec4 vis = mix(texture2D(uVisTex, uv), texture2D(uVisTex2, uv), isRight);
-        vec4 blur = mix(texture2D(uVisBlurTex, uv), texture2D(uVisBlurTex2, uv), isRight);
+        // Sample only THIS eye's maps (isRight is exactly 0 or 1, so this equals the
+        // old mix of both). No mipmaps → the branch-local fetch LOD is irrelevant.
+        vec4 vis, blur;
+        if (isRight > 0.5) { vis = texture2D(uVisTex2, uv); blur = texture2D(uVisBlurTex2, uv); }
+        else { vis = texture2D(uVisTex, uv); blur = texture2D(uVisBlurTex, uv); }
         float classM = max(vis.b, 1.0 - uDynOnly);
         float visibility = mix(vis.a, blur.a, classM);
         
@@ -1586,8 +1586,9 @@ function createFlashlight() {
         void main() {
           vec2 uv = vec2(mod(gl_FragCoord.x, uHalfW), gl_FragCoord.y) / vec2(uHalfW, uBufH);
           float isRight = step(uHalfW, gl_FragCoord.x);
-          vec4 vis = mix(texture2D(uVisTex, uv), texture2D(uVisTex2, uv), isRight);
-          vec4 blur = mix(texture2D(uVisBlurTex, uv), texture2D(uVisBlurTex2, uv), isRight);
+          vec4 vis, blur;
+          if (isRight > 0.5) { vis = texture2D(uVisTex2, uv); blur = texture2D(uVisBlurTex2, uv); }
+          else { vis = texture2D(uVisTex, uv); blur = texture2D(uVisBlurTex, uv); }
           float classM = max(vis.b, 1.0 - uDynOnly);
           float overAmt = mix(vis.g, blur.g, classM) * (uMaskStrength / 100.0);
           gl_FragColor = vec4(vec3(1.0), overAmt);
@@ -1753,7 +1754,10 @@ function toggleFlashlightMode() {
   if (flashlightMode) {
     if (!flashlightModel) createFlashlight();
     flashlightModel.visible = true;
-    spotGroup.visible = true;
+    // spotGroup stays hidden in the main eye pass: its stencil-only redraw fed the
+    // stencil-tested darknessOverlay, which is OFF while the flashlight is on —
+    // nothing reads that stencil. It is shown only for the nested vis renders.
+    spotGroup.visible = false;
     darknessOverlay.visible = false;   // coneDarkness now covers the whole screen from the blurred vis
     coneDarkness.visible = true;
     if (flashlightOver) flashlightOver.visible = flashOver > 0;
@@ -1981,21 +1985,23 @@ function renderFlashlightShadow(r) {
     receiverMatThru.colorWrite = true;
     // SHINE THRU FURNITURE: hide furniture receivers in the visibility pass —
     // the surface behind them fills their pixels, so they inherit its light.
-    const _thruHidden = [];
     if (flashThruFurniture) {
       for (const [src, p] of lightProxies) {
         if (p.recv.visible && src.userData.__furn === true) { p.recv.visible = false; _thruHidden.push(p.recv); }
       }
     }
+    spotGroup.visible = true;
     r.setRenderTarget(visRT);
-    r.clear(true, true, false);
+    r.clear(true, false, false);
     r.render(spotGroup, camL);
     if (camR && visRT2) {
       r.setRenderTarget(visRT2);
-      r.clear(true, true, false);
+      r.clear(true, false, false);
       r.render(spotGroup, camR);
     }
-    for (const m of _thruHidden) m.visible = true;
+    spotGroup.visible = false;
+    for (let i = 0; i < _thruHidden.length; i++) _thruHidden[i].visible = true;
+    _thruHidden.length = 0;
     // Gaussian blur of the vis field (LIGHT BLUR): two separable passes per eye.
     if (lightBlur > 0) {
       const stepUv = lightBlur * 0.64 / 512;
