@@ -106,6 +106,7 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
     const float RANGE = ${f(cfg.range)};
     const float NEAR = ${f(cfg.near)};
     const float CONE_COS = ${coneCos(cfg).toFixed(6)};
+    const float HALF_ANGLE = ${((cfg.coneAngle * Math.PI) / 360).toFixed(6)};
     const float BIAS_CONST = ${f(cfg.biasConst)};
     const float BIAS_SLOPE = ${(cfg.biasSlopeTexels * texelScale(cfg)).toExponential(6)};
     const float MAX_SLOPE = ${f(cfg.maxSlope)};
@@ -127,15 +128,23 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       // uDist. FLASH OVER is a shorter linear window inside this same distance.
       float falloffFactor = clamp(1.0 - d / uDist, 0.0, 1.0);
       
-      // Calculate cone edge fade factor (0-1)
+      // FLASH FADE = a DARK VEIL that fades IN over the beam from the cone edge
+      // inward — the light itself never dims. The light contribution (A, G) is
+      // full strength (distance falloff only) everywhere the cone reaches; the
+      // veil opacity (R) ramps 0 → 1 from the inner fade radius out to the cone
+      // edge and is composited as darkness ON TOP of the light by coneDarkness /
+      // flashlightOver. uFade 0 = hard edge (no veil), 1 = veil spans the outer
+      // 75% of the cone radius.
       float coneDot = dot(-L, uLightDir);
-      float fadeFactor = smoothstep(CONE_COS - 0.2 * uFade, CONE_COS, coneDot);
-      
-      // Combine falloff and fade
-      float visibility = falloffFactor * fadeFactor;
-      float shape = fadeFactor;
-      
-      if (visibility <= 0.0 || d > RANGE || coneDot < CONE_COS - 0.2) discard;
+      float veil = 1.0 - step(CONE_COS, coneDot);
+      if (uFade > 0.0) {
+        float innerCos = cos(HALF_ANGLE * (1.0 - 0.75 * uFade));
+        veil = 1.0 - smoothstep(CONE_COS, innerCos, coneDot);
+      }
+      float visibility = falloffFactor;
+      float shape = 1.0;
+
+      if (visibility <= 0.0 || veil >= 1.0 || d > RANGE || coneDot < CONE_COS) discard;
       
       // Flat geometric normal from screen derivatives (no normal attribute needed),
       // oriented toward the viewer: we can only see the lit side if the light is on our side.
@@ -151,14 +160,16 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       float tanT = min(sqrt(max(1.0 - ndl * ndl, 0.0)) / ndl, MAX_SLOPE);
       if (lc.w - occ > BIAS_CONST + BIAS_SLOPE * lc.w * tanT) discard;
       
-      // G = over-bright amount: the beam's FULL shape (cone edge + fade + N·L,
-      // same dimensions as the main light) scaled by the FLASH OVER linear reach
+      // G = over-bright amount: the beam's FULL shape (same dimensions as the main
+      // light; the FLASH FADE veil is NOT baked in — it is laid over the white
+      // downstream, like the darkness) scaled by the FLASH OVER linear reach
       // (white at the lamp, zero at uOverReach). A = full visibility (with the
       // distance falloff) for the darkness removal.
       float overShape = shape * clamp(1.0 - d / uOverReach, 0.0, 1.0) * step(0.0001, uOverReach);
       // B = surface class: 1 = dynamic mesh (furniture), 0 = structure
       // (walls / floor / ceiling / monster). Gates where the blur applies.
-      gl_FragColor = vec4(0.0, overShape, uClass, visibility);
+      // R = edge dark-veil opacity (FLASH FADE), drawn over the light downstream.
+      gl_FragColor = vec4(veil, overShape, uClass, visibility);
     }`;
   return { vertexShader, fragmentShader };
 }
