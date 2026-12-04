@@ -195,17 +195,85 @@ export function cutDoorways(pts, zones) {
 }
 
 /** Scene-mesh index buffer without triangles touching a doorway (floor-level ones kept so the beam still lands). null = untouched. */
+// Same test as inDoor / inDoorXZ over zones flattened by flatZones (no per-point objects:
+// these run over every vertex of Quest's 60k-triangle room mesh).
+// Layout per zone: [n, minX, maxX, minZ, maxZ, (x,y,z,d) × n]. The XZ box is a padded,
+// conservative pre-reject (points outside it fail a vertical half-space anyway); points
+// inside it get the exact half-space test, so results match inDoor / inDoorXZ exactly.
+const ZONE_HDR = 5;
+function flatZones(zones) {
+  let n = 0;
+  for (const z of zones) n += ZONE_HDR + z.length * 4;
+  const f = new Float64Array(n);
+  let o = 0;
+  for (const z of zones) {
+    f[o] = z.length;
+    let x0 = -Infinity, x1 = Infinity, z0 = -Infinity, z1 = Infinity;
+    if (z.length === 5 && z[4].y !== 0) {   // doorZones shape: 4 vertical half-spaces + top
+      const fp = doorFootprint(z);
+      x0 = Infinity; x1 = -Infinity; z0 = Infinity; z1 = -Infinity;
+      for (const p of fp) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z); }
+      const pad = 1e-6 * (1 + Math.abs(x0) + Math.abs(x1) + Math.abs(z0) + Math.abs(z1));
+      x0 -= pad; x1 += pad; z0 -= pad; z1 += pad;
+    }
+    f[o + 1] = x0; f[o + 2] = x1; f[o + 3] = z0; f[o + 4] = z1;
+    o += ZONE_HDR;
+    for (const h of z) { f[o++] = h.x; f[o++] = h.y; f[o++] = h.z; f[o++] = h.d; }
+  }
+  return f;
+}
+/** Could anything in this XZ box be inside a zone? (box padded for interpolation rounding) */
+function boxNearZone(f, x0, x1, z0, z1) {
+  if (!(x0 <= x1 && z0 <= z1)) return true;   // NaN corner: no box, let the exact test decide
+  const p = 1e-9 * (1 + Math.abs(x0) + Math.abs(x1) + Math.abs(z0) + Math.abs(z1));
+  if (!(p < Infinity)) return true;
+  for (let o = 0, n = f.length; o < n; o += ZONE_HDR + (f[o] | 0) * 4) {
+    if (x1 + p >= f[o + 1] && x0 - p <= f[o + 2] && z1 + p >= f[o + 3] && z0 - p <= f[o + 4]) return true;
+  }
+  return false;
+}
+function inFlat(f, x, y, z) {
+  for (let o = 0, n = f.length; o < n;) {
+    const end = o + ZONE_HDR + (f[o] | 0) * 4;
+    if (x >= f[o + 1] && x <= f[o + 2] && z >= f[o + 3] && z <= f[o + 4]) {
+      let inside = true;
+      for (let k = o + ZONE_HDR; k < end; k += 4) if (!(f[k] * x + f[k + 1] * y + f[k + 2] * z - f[k + 3] <= 0)) { inside = false; break; }
+      if (inside) return true;
+    }
+    o = end;
+  }
+  return false;
+}
+function inFlatXZ(f, x, z) {   // inDoorXZ: only the vertical half-spaces (h.y === 0) count
+  for (let o = 0, n = f.length; o < n;) {
+    const end = o + ZONE_HDR + (f[o] | 0) * 4;
+    if (x >= f[o + 1] && x <= f[o + 2] && z >= f[o + 3] && z <= f[o + 4]) {
+      let inside = true;
+      for (let k = o + ZONE_HDR; k < end; k += 4) if (f[k + 1] === 0 && !(f[k] * x + f[k + 2] * z - f[k + 3] <= 0)) { inside = false; break; }
+      if (inside) return true;
+    }
+    o = end;
+  }
+  return false;
+}
+
 export function meshIndicesOutsideDoors(vertices, indices, matrix, zones, floorY) {
   if (!zones.length || !vertices || !indices) return null;
-  const keep = [];
-  const P = (i) => xform(matrix, vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2]);
+  const f = flatZones(zones), W = roomVerts(vertices, matrix), minY = floorY + BAND_LO;
+  const keep = new Uint32Array(indices.length);
+  let n = 0;
   for (let t = 0; t + 2 < indices.length; t += 3) {
-    const a = P(indices[t]), b = P(indices[t + 1]), c = P(indices[t + 2]);
-    const mid = { x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3, z: (a.z + b.z + c.z) / 3 };
-    const door = Math.max(a.y, b.y, c.y) > floorY + BAND_LO && (inDoor(a, zones) || inDoor(b, zones) || inDoor(c, zones) || inDoor(mid, zones));
-    if (!door) keep.push(indices[t], indices[t + 1], indices[t + 2]);
+    const ia = indices[t] * 3, ib = indices[t + 1] * 3, ic = indices[t + 2] * 3;
+    const ax = W[ia], ay = W[ia + 1], az = W[ia + 2];
+    const bx = W[ib], by = W[ib + 1], bz = W[ib + 2];
+    const cx = W[ic], cy = W[ic + 1], cz = W[ic + 2];
+    const door = Math.max(ay, by, cy) > minY
+      && boxNearZone(f, Math.min(ax, bx, cx), Math.max(ax, bx, cx), Math.min(az, bz, cz), Math.max(az, bz, cz))
+      && (inFlat(f, ax, ay, az) || inFlat(f, bx, by, bz) || inFlat(f, cx, cy, cz)
+      || inFlat(f, (ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3));
+    if (!door) { keep[n++] = indices[t]; keep[n++] = indices[t + 1]; keep[n++] = indices[t + 2]; }
   }
-  return keep.length === indices.length ? null : Uint32Array.from(keep);
+  return n === indices.length ? null : keep.slice(0, n);
 }
 
 /**
@@ -257,30 +325,264 @@ export function classifyPlanes(recs) {
   };
 }
 
-/** Sample mesh triangles at ~cell spacing; keep XZ of points between knee and head height. */
-export function sampleMesh(m, floorY, cell) {
-  const out = [];
+// Mesh → nav obstacle points. Sampling Quest's room mesh (3 × 50-67k triangles) is the
+// expensive part, and its knee..head band moves with floorY, which jitters by fractions
+// of a mm whenever Quest re-stamps the floor plane. So each mesh is sampled ONCE into a
+// band padded by MESH_PAD (samples kept per triangle with the triangle's y range), and a
+// floorY inside the pad is served by filtering that cache — bit-identical to sampling
+// at that floorY directly (same triangles, same samples, same order, same cap).
+export const MESH_PAD = 0.25;
+
+// Room-space copy of a mesh's vertices — exactly xform() per vertex, done once instead of
+// once per triangle corner. Scratch buffer reused across calls.
+let _verts = new Float64Array(0), _seen = new Uint8Array(0);
+const _scratch = { rep: new Uint8Array(8192), box: new Float64Array(8192), tri: new Float64Array(4096), triI: new Int32Array(4096), pts: new Float64Array(16384) };
+function roomVerts(v, e) {
+  if (_verts.length < v.length) _verts = new Float64Array(v.length);
+  const W = _verts;
+  for (let i = 0; i + 2 < v.length; i += 3) {
+    const x = v[i], y = v[i + 1], z = v[i + 2];
+    W[i] = e[0] * x + e[4] * y + e[8] * z + e[12];
+    W[i + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+    W[i + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+  }
+  return W;
+}
+const SAMPLE_CAP = 400000;   // numbers (x,z pairs) per mesh, as before
+
+// Barycentric weights of the n-subdivision sample lattice: for i in 0..n, j in 0..n-i:
+// u = i/n, w = j/n, k = 1-u-w (computed exactly as the sampling loop always did).
+// corner = which triangle vertex the sample IS (0 a, 1 b, 2 c), -1 for the rest.
+const _bary = [];
+function baryTable(n) {
+  let B = _bary[n];
+  if (B) return B;
+  const kuw = [], corner = [];
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= n - i; j++) {
+    const u = i / n, w = j / n, k = 1 - u - w;
+    kuw.push(k, u, w);
+    corner.push(j === 0 ? (i === 0 ? 0 : i === n ? 1 : -1) : (i === 0 && j === n ? 2 : -1));
+  }
+  B = _bary[n] = { kuw: Float64Array.from(kuw), corner: Int8Array.from(corner), count: corner.length };
+  return B;
+}
+
+/** Samples (x,y,z) of every triangle that can touch the knee..head band for floors within MESH_PAD of floorY. */
+export function sampleMeshBand(m, floorY, cell) {
   const v = m.vertices, idx = m.indices, e = m.matrix;
-  if (!v || !idx) return out;
-  const lo = floorY + MESH_LO, hi = floorY + MESH_HI;
-  const P = (i) => {
-    const p = xform(e, v[i * 3], v[i * 3 + 1], v[i * 3 + 2]);
-    return [p.x, p.y, p.z];
-  };
+  const lo = floorY + MESH_LO - MESH_PAD, hi = floorY + MESH_HI + MESH_PAD;
+  const band = { lo, hi, cell, tri: new Float64Array(0), triI: new Int32Array(0), triN: 0, pts: new Float64Array(0), ptsN: 0, rep: new Uint8Array(0), box: new Float64Array(0) };
+  if (!v || !idx) return band;
+  const W = roomVerts(v, e);
+  // A triangle's corner samples are exactly its vertices (k/u/w are 1 and 0s), so a
+  // vertex shared by several triangles yields the same point several times. Repeats are
+  // flagged (still counted toward the cap) and not handed to the nav grid twice.
+  const nv = (v.length / 3) | 0;
+  if (_seen.length < nv) _seen = new Uint8Array(nv); else _seen.fill(0, 0, nv);
+  const seen = _seen;
+  // Scratch buffers shared across calls (grown, never shrunk); the band keeps exact-size copies.
+  let { rep, box, tri, triI, pts } = _scratch, sn = 0, tn = 0, pn = 0;   // sn = sample count (pn / 3)
   const step = cell * 0.7;
-  for (let t = 0; t + 2 < idx.length && out.length < 400000; t += 3) {
-    const a = P(idx[t]), b = P(idx[t + 1]), c = P(idx[t + 2]);
-    if (Math.max(a[1], b[1], c[1]) < lo || Math.min(a[1], b[1], c[1]) > hi) continue;
-    const len = Math.max(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]), Math.hypot(a[0] - c[0], a[1] - c[1], a[2] - c[2]));
-    const n = Math.min(40, Math.max(1, Math.ceil(len / step)));
-    for (let i = 0; i <= n; i++) for (let j = 0; j <= n - i; j++) {
-      const u = i / n, w = j / n, k = 1 - u - w;
-      const y = a[1] * k + b[1] * u + c[1] * w;
+  for (let t = 0; t + 2 < idx.length; t += 3) {
+    const ia = idx[t] * 3, ib = idx[t + 1] * 3, ic = idx[t + 2] * 3;
+    const a0 = W[ia], a1 = W[ia + 1], a2 = W[ia + 2];
+    const b0 = W[ib], b1 = W[ib + 1], b2 = W[ib + 2];
+    const c0 = W[ic], c1 = W[ic + 1], c2 = W[ic + 2];
+    const ymax = Math.max(a1, b1, c1), ymin = Math.min(a1, b1, c1);
+    if (ymax < lo || ymin > hi) continue;
+    // n = ceil(max edge / step) with Math.hypot, as before. sqrt(x²+y²+z²) is within a couple
+    // of ulps of hypot and ~20× cheaper, so it decides unless len/step sits next to an integer.
+    const ex = a0 - b0, ey = a1 - b1, ez = a2 - b2, fx = a0 - c0, fy = a1 - c1, fz = a2 - c2;
+    let q = Math.max(Math.sqrt(ex * ex + ey * ey + ez * ez), Math.sqrt(fx * fx + fy * fy + fz * fz)) / step;
+    if (!(Math.abs(q - Math.round(q)) > 1e-9 * (1 + q))) q = Math.max(Math.hypot(ex, ey, ez), Math.hypot(fx, fy, fz)) / step;
+    const n = Math.min(40, Math.max(1, Math.ceil(q)));
+    if (tn + 2 > tri.length) {
+      const g = new Float64Array(tri.length * 2); g.set(tri); tri = _scratch.tri = g;
+      const gi = new Int32Array(triI.length * 2); gi.set(triI); triI = _scratch.triI = gi;
+    }
+    const start = pn;
+    const B = baryTable(n), BC = B.corner;   // (k, u, w) per sample, same order as the i/j loops
+    if (pn + B.count * 3 > pts.length) { const g = new Float64Array(Math.max(pts.length * 2, pn + B.count * 3)); g.set(pts); pts = _scratch.pts = g; }
+    if (sn + B.count > rep.length) { const g = new Uint8Array(Math.max(rep.length * 2, sn + B.count)); g.set(rep); rep = _scratch.rep = g; }
+    for (let q = 0, o = 0; q < B.count; q++, o += 3) {
+      const k = B.kuw[o], u = B.kuw[o + 1], w = B.kuw[o + 2];
+      const y = a1 * k + b1 * u + c1 * w;
       if (y < lo || y > hi) continue;
-      out.push(a[0] * k + b[0] * u + c[0] * w, a[2] * k + b[2] * u + c[2] * w);
+      const cq = BC[q];
+      if (cq >= 0) { const vi = idx[t + cq]; if (seen[vi]) rep[sn] = 1; else seen[vi] = 1; }
+      sn++;
+      pts[pn++] = a0 * k + b0 * u + c0 * w; pts[pn++] = y; pts[pn++] = a2 * k + b2 * u + c2 * w;
+    }
+    if (tn * 2 + 4 > box.length) { const g = new Float64Array(box.length * 2); g.set(box); box = _scratch.box = g; }
+    box[tn * 2] = Math.min(a0, b0, c0); box[tn * 2 + 1] = Math.max(a0, b0, c0);
+    box[tn * 2 + 2] = Math.min(a2, b2, c2); box[tn * 2 + 3] = Math.max(a2, b2, c2);
+    triI[tn] = start; triI[tn + 1] = pn;
+    tri[tn++] = ymin; tri[tn++] = ymax;
+  }
+  band.tri = tri.slice(0, tn); band.triI = triI.slice(0, tn); band.triN = tn; band.pts = pts.slice(0, pn); band.ptsN = pn;
+  band.rep = rep.slice(0, sn); band.box = box.slice(0, tn * 2);
+  rep.fill(0, 0, sn);   // scratch rep flags are sparse writes: clear for the next call
+  return band;
+}
+
+/** Does this band cache cover the knee..head band of floorY? */
+export const bandCovers = (band, floorY, cell) => !!band && band.cell === cell
+  && floorY + MESH_LO >= band.lo && floorY + MESH_HI <= band.hi;
+
+// Fast path: samples bucketed by y into 0.1 mm bins (bin index is monotonic in y), so the
+// knee..head band of any floorY is one contiguous run of whole bins plus per-sample checks
+// in the two edge bins — no walk over the whole cache. A sample lies inside its triangle's
+// y range, so "y in band" implies "triangle overlaps band"; rounding-edge samples (flat
+// triangles whose interpolated y lands an ulp outside, NaN) are kept aside and tested
+// exactly like the original loop.
+const BIN_K = 1e4;
+function binOf(band, y) {
+  const b = Math.floor((y - band.lo) * BIN_K);
+  return b < 0 ? 0 : b >= band.nb ? band.nb - 1 : b;
+}
+function bandSort(band) {
+  const { tri, triI, triN, pts, ptsN } = band, ns = ptsN / 3;
+  const normal = new Int32Array(ns), exc = [];
+  let nn = 0;
+  for (let t = 0; t < triN; t += 2) {
+    const ymin = tri[t], ymax = tri[t + 1];
+    for (let p = triI[t], end = triI[t + 1], si = (p / 3) | 0; p < end; p += 3, si++) {
+      const y = pts[p + 1];
+      if (ymin <= y && y <= ymax) normal[nn++] = si; else exc.push(si, t);
     }
   }
+  const nb = band.nb = Math.max(1, Math.ceil((band.hi - band.lo) * BIN_K) + 2);
+  const start = new Int32Array(nb + 1), bin = new Int32Array(nn);
+  for (let i = 0; i < nn; i++) { const b = binOf(band, pts[normal[i] * 3 + 1]); bin[i] = b; start[b + 1]++; }
+  for (let b = 0; b < nb; b++) start[b + 1] += start[b];
+  const fill = start.slice(0, nb), ord = new Int32Array(nn);
+  for (let i = 0; i < nn; i++) ord[fill[bin[i]]++] = normal[i];
+  band.sorted = { ord, start, exc: Int32Array.from(exc), emitSig: null };
+}
+
+function bandDoors(band, zones) {
+  const sig = zones.length ? JSON.stringify(zones) : '';
+  if (band.doorSig === sig) return;
+  band.doorSig = sig;
+  band.door = null;
+  if (zones.length) {
+    const f = flatZones(zones), d = band.door = new Uint8Array(band.ptsN / 3), pts = band.pts, box = band.box, triI = band.triI;
+    for (let t = 0; t < band.triN; t += 2) {
+      if (!boxNearZone(f, box[t * 2], box[t * 2 + 1], box[t * 2 + 2], box[t * 2 + 3])) continue;   // all samples outside every doorway
+      for (let p = triI[t], end = triI[t + 1], si = (p / 3) | 0; p < end; p += 3, si++) d[si] = inFlatXZ(f, pts[p], pts[p + 2]) ? 1 : 0;
+    }
+  }
+}
+
+function bandPointsSorted(band, floorY, zones) {
+  if (!band.sorted) bandSort(band);
+  bandDoors(band, zones);
+  const S = band.sorted, door = band.door, rep = band.rep, pts = band.pts, tri = band.tri, nb = band.nb;
+  if (S.emitSig !== band.doorSig) {        // samples the nav grid gets, same bin order
+    const { ord, start } = S, es = new Int32Array(nb + 1), eo = new Int32Array(ord.length), exz = new Float32Array(ord.length * 2);
+    let k = 0;
+    for (let b = 0; b < nb; b++) {
+      es[b] = k;
+      for (let i = start[b]; i < start[b + 1]; i++) {
+        const s = ord[i];
+        if (rep[s] || (door && door[s])) continue;
+        eo[k] = s; exz[k * 2] = pts[s * 3]; exz[k * 2 + 1] = pts[s * 3 + 2]; k++;
+      }
+    }
+    es[nb] = k;
+    S.es = es; S.eo = eo; S.exz = exz; S.emitSig = band.doorSig;
+  }
+  const lo = floorY + MESH_LO, hi = floorY + MESH_HI;
+  const bl = binOf(band, lo), bh = binOf(band, hi);
+  // count toward the cap (all samples in band, repeats and doorways included)
+  let count = bh > bl + 1 ? S.start[bh] - S.start[bl + 1] : 0;
+  for (const b of bl === bh ? [bl] : [bl, bh]) for (let i = S.start[b]; i < S.start[b + 1]; i++) {
+    const y = pts[S.ord[i] * 3 + 1];
+    if (!(y < lo || y > hi)) count++;
+  }
+  let extra = null;
+  for (let i = 0; i < S.exc.length; i += 2) {
+    const s = S.exc[i], t = S.exc[i + 1], y = pts[s * 3 + 1];
+    if (tri[t + 1] < lo || tri[t] > hi || y < lo || y > hi) continue;
+    count++;
+    if (rep[s] || (door && door[s])) continue;
+    (extra ||= []).push(pts[s * 3], pts[s * 3 + 2]);
+  }
+  if (count * 2 > SAMPLE_CAP) return null;   // the per-mesh cap would cut in: caller takes the ordered path
+  for (const b of bl === bh ? [bl] : [bl, bh]) for (let i = S.es[b]; i < S.es[b + 1]; i++) {
+    const s = S.eo[i], y = pts[s * 3 + 1];
+    if (!(y < lo || y > hi)) (extra ||= []).push(pts[s * 3], pts[s * 3 + 2]);
+  }
+  const run = bh > bl + 1 ? S.exz.subarray(S.es[bl + 1] * 2, S.es[bh] * 2) : S.exz.subarray(0, 0);
+  if (!extra) return run;
+  const out = new Float32Array(run.length + extra.length);
+  out.set(run); out.set(extra, run.length);
   return out;
+}
+
+/**
+ * XZ of the cached samples between knee and head height above floorY, minus doorways,
+ * as the Float32 the nav grid takes — the same point set as filtering
+ * sampleMesh(m, floorY, cell) (order may differ; the grid is order-independent).
+ */
+export function bandPoints(band, floorY, zones) {
+  return bandPointsSorted(band, floorY, zones) || bandPointsOrdered(band, floorY, zones, Float32Array);
+}
+
+/** Original triangle-order walk (exact incl. the per-mesh cap). */
+function bandPointsOrdered(band, floorY, zones, Out) {
+  const lo = floorY + MESH_LO, hi = floorY + MESH_HI;
+  const { tri, triI, triN, pts } = band;
+  bandDoors(band, zones);   // doorway verdict per sample, cached until the doorways change
+  const door = band.door, rep = band.rep;
+  let out = new Out(Math.min(band.ptsN / 3 * 2, SAMPLE_CAP + 82 * 41)), on = 0, taken = 0;
+  for (let t = 0; t < triN && taken < SAMPLE_CAP; t += 2) {
+    if (tri[t + 1] < lo || tri[t] > hi) continue;
+    for (let p = triI[t], end = triI[t + 1]; p < end; p += 3) {
+      const y = pts[p + 1];
+      if (y < lo || y > hi) continue;
+      taken += 2;
+      const s = (p / 3) | 0;
+      if (rep[s] || (door && door[s])) continue;
+      const x = pts[p], z = pts[p + 2];
+      if (on + 2 > out.length) { const g = new Out(out.length * 2 + 2); g.set(out); out = g; }
+      out[on++] = x; out[on++] = z;
+    }
+  }
+  return on === out.length ? out : out.slice(0, on);
+}
+
+/** Sample mesh triangles at ~cell spacing; keep XZ of points between knee and head height. */
+export function sampleMesh(m, floorY, cell) {
+  const band = sampleMeshBand(m, floorY, cell);
+  band.rep = new Uint8Array(band.ptsN / 3);   // the plain list keeps repeated vertices
+  return Array.from(bandPointsOrdered(band, floorY, [], Float64Array));
+}
+
+// Quest re-stamps lastChangedTime on planes/meshes whose data did not change. Rebuilding
+// for those (new record → re-sample, re-triangulate, re-upload occluders) was the periodic
+// hitch; a re-stamp with bit-identical data now just updates the stamp.
+function samePlane(rec, orientation, label, polygon, m) {
+  if (rec.srcOrientation !== orientation || rec.label !== label || rec.polygon.length !== polygon.length) return false;
+  for (let i = 0; i < 16; i++) if (rec.matrix[i] !== m[i]) return false;
+  for (let i = 0; i < polygon.length; i++) {
+    const p = polygon[i], q = rec.polygon[i];
+    if (q.x !== p.x || q.y !== (p.y || 0) || q.z !== p.z) return false;
+  }
+  return true;
+}
+function sameArray(a, b) {
+  if (!a || !b) return a === b;
+  if (a.length !== b.length || a.constructor !== b.constructor) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && !(a[i] !== a[i] && b[i] !== b[i])) return false;
+  return true;
+}
+// Compared against copies taken when the record was made, so a buffer the runtime
+// rewrote in place is still caught.
+function sameMesh(rec, mesh, label, m) {
+  if (rec.label !== label || !rec.vCopy || !rec.iCopy) return false;
+  for (let i = 0; i < 16; i++) if (rec.matrix[i] !== m[i]) return false;
+  return sameArray(rec.vCopy, mesh.vertices) && sameArray(rec.iCopy, mesh.indices);
 }
 
 const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02;
@@ -290,7 +592,7 @@ export class RoomModel {
   /** hooks: { planeAdded(rec), planeRemoved(rec) } — for visualization. */
   constructor(hooks = {}) {
     this.hooks = hooks;
-    this.nav = new NavGrid({ cell: 0.15, radius: 0.25 });
+    this.nav = new NavGrid({ cell: 0.15, radius: 0.18 });
     this.planes = new Map();   // XRPlane → record
     this.meshes = new Map();   // XRMesh → record
     this.reset();
@@ -337,9 +639,11 @@ export class RoomModel {
     d.planesInFrame = set ? set.size ?? [...set].length : 0;
     d.poseMisses = 0;
     if (set) {
-      for (const [key, rec] of this.planes) if (!set.has(key)) {
-        this.hooks.planeRemoved?.(rec); this.planes.delete(key); this.dirty = true;
-      }
+      // Planes that left the set. If the runtime re-issued one as a new XRPlane with
+      // bit-identical data this frame, its record is carried over (see below); the rest
+      // are dropped after the scan, exactly as before.
+      let gone = null;
+      for (const [key, rec] of this.planes) if (!set.has(key)) { (gone ||= []).push(rec); this.planes.delete(key); }
       for (const plane of set) {
         const space = planeSpace(plane);
         const pose = space && frame.getPose(space, refSpace);
@@ -347,15 +651,23 @@ export class RoomModel {
         const m = pose.transform.matrix;
         let rec = this.planes.get(plane);
         if (!rec || rec.changed !== plane.lastChangedTime || moved(rec.matrix, m)) {
+          const orientation = typeof plane.orientation === 'string' ? plane.orientation : undefined;
+          const label = planeLabel(plane);
+          if (rec && samePlane(rec, orientation, label, plane.polygon, m)) { rec.changed = plane.lastChangedTime; continue; }
+          if (!rec && gone) {
+            const i = gone.findIndex((g) => samePlane(g, orientation, label, plane.polygon, m));
+            if (i >= 0) { const g = gone.splice(i, 1)[0]; g.changed = plane.lastChangedTime; this.planes.set(plane, g); continue; }
+          }
           if (rec) this.hooks.planeRemoved?.(rec);
-          rec = makePlaneRecord(typeof plane.orientation === 'string' ? plane.orientation : undefined,
-            planeLabel(plane), plane.polygon, m);
+          rec = makePlaneRecord(orientation, label, plane.polygon, m);
+          rec.srcOrientation = orientation;
           rec.changed = plane.lastChangedTime;
           this.planes.set(plane, rec);
           this.hooks.planeAdded?.(rec);
           this.dirty = true;
         }
       }
+      if (gone) for (const rec of gone) { this.hooks.planeRemoved?.(rec); this.dirty = true; }
     }
 
     if (!d.meshDisabled) {
@@ -364,22 +676,33 @@ export class RoomModel {
         d.meshModuleActive = !!meshes;
         d.meshesInFrame = meshes ? meshes.size ?? [...meshes].length : 0;
         if (meshes) {
-          for (const key of this.meshes.keys()) if (!meshes.has(key)) { this.meshes.delete(key); this.dirty = true; }
+          let gone = null;   // as for planes: identical re-issued meshes keep their record (and caches)
+          for (const [key, rec] of this.meshes) if (!meshes.has(key)) { (gone ||= []).push(rec); this.meshes.delete(key); }
           for (const mesh of meshes) {
             const rec = this.meshes.get(mesh);
             if (rec && rec.changed === mesh.lastChangedTime) continue;
             const pose = frame.getPose(mesh.meshSpace, refSpace);
             if (!pose) continue;
+            const label = String(mesh.semanticLabel || '').toLowerCase();
+            if (rec && sameMesh(rec, mesh, label, pose.transform.matrix)) { rec.changed = mesh.lastChangedTime; continue; }
+            if (!rec && gone) {
+              const i = gone.findIndex((g) => sameMesh(g, mesh, label, pose.transform.matrix));
+              if (i >= 0) { const g = gone.splice(i, 1)[0]; g.changed = mesh.lastChangedTime; this.meshes.set(mesh, g); continue; }
+            }
             this.meshes.set(mesh, {
               changed: mesh.lastChangedTime,
-              label: String(mesh.semanticLabel || '').toLowerCase(),
+              label,
               matrix: Array.from(pose.transform.matrix),
               vertices: mesh.vertices,
               indices: mesh.indices,
-              points: null,
+              vCopy: mesh.vertices && mesh.vertices.slice ? mesh.vertices.slice() : null,   // for sameMesh
+              iCopy: mesh.indices && mesh.indices.slice ? mesh.indices.slice() : null,
+              band: null,     // sampleMeshBand cache
+              points: null,   // bandPoints for (navFloorY, navDoors)
             });
             this.dirty = true;
           }
+          if (gone && gone.length) this.dirty = true;
         }
       } catch (e) {
         // Mesh API misbehaved at runtime → drop meshes, carry on with planes alone.
@@ -408,15 +731,28 @@ export class RoomModel {
     this.counts = c.counts;
     this.doorZones = c.doorZones;
 
-    const pts = [];
+    // Mesh obstacle points: sampled once per mesh version, re-filtered only when floorY or
+    // the doorways change, concatenated into one Float32Array (no per-point garbage).
+    const doors = JSON.stringify(c.doorZones), cell = this.nav.cell;
+    let total = 0;
+    const use = this._meshPts || (this._meshPts = []);
+    use.length = 0;
     for (const m of this.meshes.values()) {
       if (FURNITURE_MESH_SKIP.has(m.label)) continue;
-      if (!m.points || m.floorY !== c.floorY) { m.points = sampleMesh(m, c.floorY, this.nav.cell); m.floorY = c.floorY; }
-      for (let i = 0; i + 1 < m.points.length; i += 2) {
-        if (!inDoorXZ(m.points[i], m.points[i + 1], c.doorZones)) pts.push(m.points[i], m.points[i + 1]);
+      if (!m.points || m.navFloorY !== c.floorY || m.navDoors !== doors) {
+        if (!bandCovers(m.band, c.floorY, cell)) m.band = sampleMeshBand(m, c.floorY, cell);
+        m.points = bandPoints(m.band, c.floorY, c.doorZones);
+        m.navFloorY = c.floorY; m.navDoors = doors;
       }
+      if (m.points.length) { use.push(m.points); total += m.points.length; }
     }
-    this.nav.build({ floors: c.floors, walls: c.walls, solids: c.solids, points: pts.length ? Float32Array.from(pts) : null,
+    let pts = null;
+    if (total) {
+      pts = new Float32Array(total);
+      for (let i = 0, o = 0; i < use.length; o += use[i].length, i++) pts.set(use[i], o);
+    }
+    use.length = 0;
+    this.nav.build({ floors: c.floors, walls: c.walls, solids: c.solids, points: pts,
       open: c.doorZones.map((z) => ({ pts: doorFootprint(z) })) }, player);
     this.hooks.rebuilt?.(recs);
   }

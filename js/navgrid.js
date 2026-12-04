@@ -24,8 +24,11 @@ function polyArea(pts) {
   return Math.abs(s) / 2;
 }
 
+const setOut = (out, x, z, mode) => { out.x = x; out.z = z; out.mode = mode; return out; };
+
 // 8-neighbourhood: [dx, dz]
 const NB = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+const NBX = Int32Array.from(NB, (d) => d[0]), NBZ = Int32Array.from(NB, (d) => d[1]);   // same order, flat
 
 export class NavGrid {
   constructor(opts = {}) {
@@ -61,7 +64,15 @@ export class NavGrid {
     for (const s of solids) for (const p of s.pts) grow(p.x, p.z);
     for (const w of walls) { grow(w[0], w[1]); grow(w[2], w[3]); }
     for (const o of open) for (const p of o.pts) grow(p.x, p.z);
-    if (points) for (let i = 0; i < points.length; i += 2) grow(points[i], points[i + 1]);
+    if (points) {   // same as grow() per point, as a tight loop (Quest scene mesh: ~10^5 points)
+      let x0 = minX, x1 = maxX, z0 = minZ, z1 = maxZ;
+      for (let i = 0; i < points.length; i += 2) {
+        const x = points[i], z = points[i + 1];
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (z < z0) z0 = z; if (z > z1) z1 = z;
+      }
+      minX = x0; maxX = x1; minZ = z0; maxZ = z1;
+    }
 
     if (minX === Infinity) { this.ok = false; return false; }   // no room data at all
     grow(focus.x, focus.z);
@@ -87,9 +98,12 @@ export class NavGrid {
     }
     for (const s of solids) { this._fillPoly(s.pts, OBSTACLE); this._strokePoly(s.pts); }
     for (const w of walls) this._stroke(w[0], w[1], w[2], w[3]);
-    if (points) for (let i = 0; i < points.length; i += 2) {
-      const k = this.cellOf(points[i], points[i + 1]);
-      if (k >= 0) raw[k] = OBSTACLE;
+    if (points) {   // cellOf() inlined
+      const w = this.w, h = this.h, x0 = this.minX, z0 = this.minZ;
+      for (let i = 0; i < points.length; i += 2) {
+        const cx = Math.floor((points[i] - x0) / c), cz = Math.floor((points[i + 1] - z0) / c);
+        if (!(cx < 0 || cz < 0 || cx >= w || cz >= h)) raw[cz * w + cx] = OBSTACLE;
+      }
     }
     // Doorways last: the floor polygons of the two rooms stop at their walls (the doorway
     // threshold is outside both), and furniture planes / jamb strokes reach into it.
@@ -223,8 +237,8 @@ export class NavGrid {
     while (head < tail) {
       const cur = queue[head++];
       const x0 = cur % w, z0 = (cur - x0) / w, d = dist[cur] + 1;
-      for (const [dx, dz] of NB) {
-        const xx = x0 + dx, zz = z0 + dz;
+      for (let q = 0; q < 8; q++) {
+        const dx = NBX[q], dz = NBZ[q], xx = x0 + dx, zz = z0 + dz;
         if (xx < 0 || zz < 0 || xx >= w || zz >= h) continue;
         const nk = zz * w + xx;
         if (block[nk] || dist[nk] >= 0) continue;
@@ -249,6 +263,15 @@ export class NavGrid {
     return this.dist[k] < 0 ? Infinity : this.dist[k] * this.cell;
   }
 
+  /** Path point from a per-grid pool (steer runs every frame; no per-frame garbage). */
+  _pt(x, z) {
+    const pool = this._pool || (this._pool = []);
+    const p = pool[this._poolN] || (pool[this._poolN] = { x: 0, z: 0 });
+    this._poolN++;
+    p.x = x; p.z = z;
+    return p;
+  }
+
   /**
    * Where should a monster at (mx,mz) head next to reach the target at (tx,tz)?
    * Returns {x, z, mode}:
@@ -259,28 +282,30 @@ export class NavGrid {
    */
   steer(mx, mz, tx, tz, out = {}) {
     this.path.length = 0;
-    const set = (x, z, mode) => { out.x = x; out.z = z; out.mode = mode; return out; };
-    if (!this.ok) return set(tx, tz, 'direct');
+    this._poolN = 0;
+    if (!this.ok) return setOut(out, tx, tz, 'direct');
     const mk = this.cellOf(mx, mz);
     if (mk >= 0 && this.block[mk]) {
       const f = this.nearestFreeCell(mx, mz, 3);
-      if (f >= 0) return set(this.centerX(f), this.centerZ(f), 'escape');
+      if (f >= 0) return setOut(out, this.centerX(f), this.centerZ(f), 'escape');
     }
     if (this.lineFree(mx, mz, tx, tz, false, this.radius + this.cell)) {
-      this.path.push({ x: mx, z: mz }, { x: tx, z: tz });
-      return set(tx, tz, 'direct');
+      this.path.push(this._pt(mx, mz), this._pt(tx, tz));
+      return setOut(out, tx, tz, 'direct');
     }
-    if (mk < 0 || this.dist[mk] < 0) return set(tx, tz, 'blocked');
+    if (mk < 0 || this.dist[mk] < 0) return setOut(out, tx, tz, 'blocked');
 
     // Follow the gradient down to the target, then string-pull to the farthest visible point.
     const { w, h, dist, block } = this;
-    const cells = [mk];
+    const cells = this._cells || (this._cells = []);
+    cells.length = 0;
+    cells.push(mk);
     let cur = mk;
     for (let i = 0; i < 120 && dist[cur] > 0; i++) {
       const x0 = cur % w, z0 = (cur - x0) / w;
       let best = -1, bestD = dist[cur], bestE = Infinity;
-      for (const [dx, dz] of NB) {
-        const xx = x0 + dx, zz = z0 + dz;
+      for (let q = 0; q < 8; q++) {
+        const dx = NBX[q], dz = NBZ[q], xx = x0 + dx, zz = z0 + dz;
         if (xx < 0 || zz < 0 || xx >= w || zz >= h) continue;
         const nk = zz * w + xx;
         if (block[nk] || dist[nk] < 0) continue;
@@ -291,19 +316,19 @@ export class NavGrid {
       if (best < 0) break;
       cells.push(best); cur = best;
     }
-    for (const k of cells) this.path.push({ x: this.centerX(k), z: this.centerZ(k) });
-    this.path[0] = { x: mx, z: mz };
-    if (dist[cur] === 0) this.path.push({ x: tx, z: tz });
+    for (let i = 0; i < cells.length; i++) this.path.push(this._pt(this.centerX(cells[i]), this.centerZ(cells[i])));
+    this.path[0] = this._pt(mx, mz);
+    if (dist[cur] === 0) this.path.push(this._pt(tx, tz));
 
     for (let i = this.path.length - 1; i > 0; i--) {
       const p = this.path[i];
       const isTarget = i === this.path.length - 1 && dist[cur] === 0;
       if (this.lineFree(mx, mz, p.x, p.z, false, isTarget ? this.radius + this.cell : 0)) {
-        return set(p.x, p.z, 'path');
+        return setOut(out, p.x, p.z, 'path');
       }
     }
     const p = this.path[Math.min(1, this.path.length - 1)];
-    return set(p.x, p.z, 'path');
+    return setOut(out, p.x, p.z, 'path');
   }
 
   /** Move with axis-separated sliding collision. Returns [x, z]. */

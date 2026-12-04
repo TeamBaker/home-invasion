@@ -95,6 +95,7 @@ export class RoomSense {
   setDebug(on) {
     this.debug = on;
     this.cellsMesh.visible = this.pathLine.visible = on;
+    if (on && this.model.nav.ok) this._updateCells();   // tiles are only refreshed while shown
     for (const r of this.model.planes.values()) this._styleViz(r);
   }
 
@@ -138,6 +139,10 @@ export class RoomSense {
     const geo = new THREE.ShapeGeometry(shape).rotateX(-Math.PI / 2);   // shape (x,-z) → plane space (x,0,z)
     const fill = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
       map: this.tex, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false,
+      // Flat polygon: only one face is ever toward the eye, so three's two-pass (back, then
+      // front) transparent-DoubleSide path draws the same pixels — but it flips needsUpdate
+      // twice per draw, re-resolving the shader program for every plane every frame.
+      forceSinglePass: true,
     }));
     const outline = new THREE.LineLoop(
       new THREE.BufferGeometry().setFromPoints(rec.polygon.map((p) => new THREE.Vector3(p.x, 0.003, p.z))),
@@ -174,6 +179,7 @@ export class RoomSense {
   }
 
   _updateCells() {
+    if (!this.cellsMesh.visible) return;   // hidden overlay: setDebug(true) refreshes it
     const nav = this.nav, m = new THREE.Matrix4();
     const cells = nav.obstacleCells();
     const n = Math.min(cells.length, this.cellsMesh.instanceMatrix.count);
@@ -197,7 +203,10 @@ export class RoomSense {
     const meshes = this.model.meshes;
     // Doorways: door-labelled meshes never occlude; other meshes lose their doorway triangles.
     const zones = this.model.doorZones || [], doorSig = JSON.stringify(zones);
-    for (const [rec, occ] of this.meshOcc) if (meshes.get(occ.userData.key) !== rec || occ.userData.doorSig !== doorSig) {
+    // A record stays valid while the model still holds it (it may now sit under a re-issued
+    // XRMesh key with identical data — same geometry, nothing to rebuild).
+    const live = new Set(meshes.values());
+    for (const [rec, occ] of this.meshOcc) if (!live.has(rec) || occ.userData.doorSig !== doorSig) {
       this._dropOcc(occ); this.meshOcc.delete(rec);
     }
     for (const [key, rec] of meshes) {
@@ -215,9 +224,12 @@ export class RoomSense {
     const floorY = this.floorY;
     for (const rec of this.model.planes.values()) {
       const want = usePlanes && (rec.kind === 'wall' || rec.kind === 'solid');
-      if (rec.occ && (!want || rec.occFloor !== floorY || rec.occDoor !== doorSig)) { this._dropOcc(rec.occ); rec.occ = null; }
+      // floorY only shapes extruded furniture; wall geometry doesn't depend on it, so a
+      // sub-mm floor jitter no longer re-triangulates and re-uploads every wall.
+      if (rec.occ && (!want || (rec.occKind === 'solid' && rec.occFloor !== floorY) || rec.occDoor !== doorSig)) { this._dropOcc(rec.occ); rec.occ = null; }
       if (!want || rec.occ) continue;
       rec.occDoor = doorSig;
+      rec.occKind = rec.kind;
       if (rec.kind === 'wall' && rec.pieces) { rec.occ = this._addOcc(piecesGeo(rec.pieces), IDENTITY); rec.occFloor = floorY; continue; }
       const shape = new THREE.Shape(rec.polygon.map((p) => new THREE.Vector2(p.x, -p.z)));
       const h = rec.y - floorY;
@@ -238,7 +250,7 @@ export class RoomSense {
     const floorY = this.floorY, doorSig = JSON.stringify(this.model.doorZones || []);
     for (const rec of this.model.planes.values()) {
       const want = rec.kind === 'wall';
-      if (rec.locc && (!want || rec.loccFloor !== floorY || rec.loccDoor !== doorSig)) { this._dropLightOcc(rec.locc); rec.locc = null; }
+      if (rec.locc && (!want || rec.loccDoor !== doorSig)) { this._dropLightOcc(rec.locc); rec.locc = null; }   // walls: independent of floorY
       if (!want || rec.locc) continue;
       rec.loccDoor = doorSig;
       if (rec.pieces) { rec.locc = this._addOcc(piecesGeo(rec.pieces), IDENTITY, this.lightOccGroup); rec.loccFloor = floorY; continue; }
