@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   FLASH, coneCos, shadowFov, texelScale, linearizeDepth, perspectiveDepth,
-  shadowBias, lightProject, isLit, receiverShaders,
+  shadowBias, lightProject, isLit, receiverShaders, scaledCone,
 } from '../js/flashlight.js';
 
 // Mock THREE.js for testing
@@ -415,4 +415,66 @@ test('furniture pass-through: no shadow from furniture, wall behind it is lit', 
   assert.equal(inFurniture([0, 0, 0.9], [box]), true, 'couch surface masked');
   assert.equal(inFurniture([0, 0, 0], [box]), false, 'wall not masked');
   assert.equal(inFurniture([0, 0, 0.9], []), false);
+});
+
+// ─────────────── BEAM DIAMETER / LIGHT DIAMETER split ───────────────
+
+test('scaledCone: 100% reproduces the old baked constants exactly', () => {
+  const half = (FLASH.coneAngle * Math.PI) / 360;
+  const c = scaledCone(100);
+  assert.equal(c.cos, +coneCos().toFixed(6), 'old CONE_COS');
+  assert.equal(c.half, +half.toFixed(6), 'old HALF_ANGLE');
+  assert.equal(c.tan, +Math.tan(half).toFixed(6), 'old beam TAN_HALF');
+  const t = Math.fround(c.tan);
+  assert.equal(c.k, Math.fround(1 + Math.fround(t * t)), 'old beam K = 1 + TAN_HALF²');
+  for (const bad of [150, NaN, undefined]) assert.ok(scaledCone(bad).half <= half + 1e-6, `clamped: ${bad}`);
+});
+
+test('scaledCone: diameter scales linearly at every distance; 0% is an empty cone', () => {
+  const t100 = Math.tan((FLASH.coneAngle * Math.PI) / 360);
+  for (const pct of [5, 20, 50, 95]) {
+    const c = scaledCone(pct);
+    assert.ok(Math.abs(c.tan - t100 * pct / 100) < 1e-12, `tan @${pct}`);
+    assert.ok(Math.abs(Math.tan(c.half) - c.tan) < 1e-12 && Math.abs(Math.cos(c.half) - c.cos) < 1e-12);
+    assert.ok(c.cos > coneCos() && c.cos < 1, 'narrower than stock, still a cone');
+  }
+  const z = scaledCone(0);
+  assert.equal(z.half, 0);
+  assert.equal(z.tan, 0);
+});
+
+test('LIGHT DIAMETER: lit footprint follows the slider, shadows unchanged, 0% lights nothing', () => {
+  const wall = { min: [-5, -5, -0.05], max: [5, 5, 0] };
+  const blocker = { min: [-0.02, -0.02, 1.0], max: [0.02, 0.02, 1.05] };
+  const L = makeLight([0, 0, 2], [0, 0, 0]);
+  const depth = bakeShadowMap(L, [wall, blocker], 256);
+  const eye = [0.3, 0, 2.2];
+  const r100 = 2 * Math.tan((FLASH.coneAngle * Math.PI) / 360);
+  for (const pct of [100, 50, 20]) {
+    const r = r100 * pct / 100;
+    assert.equal(isLit([r * 0.9, 0, 0], [0, 0, 1], eye, L, depth, FLASH, pct), true, `${pct}%: inside lit`);
+    assert.equal(isLit([r * 1.1, 0, 0], [0, 0, 1], eye, L, depth, FLASH, pct), false, `${pct}%: outside dark`);
+    // the small blocker on the axis still shadows the wall at every size
+    assert.equal(isLit([0, 0, 0], [0, 0, 1], eye, L, depth, FLASH, pct), false, `${pct}%: shadow kept`);
+  }
+  // default argument == 100% == pre-split behaviour
+  for (let i = 0; i < 50; i++) {
+    const p = [(i / 50) * r100 * 1.2, 0.01, 0];
+    assert.equal(isLit(p, [0, 0, 1], eye, L, depth), isLit(p, [0, 0, 1], eye, L, depth, FLASH, 100));
+  }
+  for (const p of [[0, 0, 0], [0.001, 0, 0], [0.1, 0, 0]]) {
+    assert.equal(isLit(p, [0, 0, 1], eye, L, () => 1, FLASH, 0), false, '0%: nothing lit');
+  }
+});
+
+test('receiver GLSL: lit cone is live (LIGHT DIAMETER uniforms), fade veil rides it', () => {
+  const { fragmentShader } = receiverShaders();
+  for (const tok of ['uniform float uConeCos', 'uniform float uHalfAngle', '#define CONE_COS uConeCos',
+    '#define HALF_ANGLE uHalfAngle', 'if (HALF_ANGLE <= 0.0) discard;',
+    'smoothstep(CONE_COS, innerCos, coneDot)', 'coneDot < CONE_COS']) {
+    assert.ok(fragmentShader.includes(tok), tok);
+  }
+  assert.ok(!/const float CONE_COS/.test(fragmentShader), 'cone no longer baked');
+  // early 0% discard comes before the smoothstep (edge0 == edge1 is undefined in GLSL)
+  assert.ok(fragmentShader.indexOf('HALF_ANGLE <= 0.0') < fragmentShader.indexOf('smoothstep('));
 });

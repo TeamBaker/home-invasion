@@ -30,6 +30,27 @@ export const coneCos = (cfg = FLASH) => Math.cos((cfg.coneAngle * Math.PI) / 360
 /** World size of one shadow texel per metre of light-space depth. */
 export const texelScale = (cfg = FLASH) => (2 * Math.tan((shadowFov(cfg) * Math.PI) / 360)) / cfg.shadowRes;
 
+/**
+ * Cone scaled to `pct`% of the stock cone's DIAMETER at every distance (0-100;
+ * 100 = the stock cone). Used for both LIGHT DIAMETER (lit area) and BEAM
+ * DIAMETER (visible haze). At 100 the values are exactly the constants the
+ * shaders used to bake in (toFixed(6)), so the default look is bit-identical.
+ * The shadow frustum stays at the stock cone (shadowFov), which contains every
+ * scaled cone, so shadows/bias need no change.
+ */
+export function scaledCone(pct, cfg = FLASH) {
+  const p = Math.max(0, Math.min(100, +pct || 0)) / 100;
+  const stockHalf = (cfg.coneAngle * Math.PI) / 360;
+  if (p >= 1) {
+    const tan = +Math.tan(stockHalf).toFixed(6);
+    const t32 = Math.fround(tan);   // k as the old shader folded `1.0 + TAN_HALF * TAN_HALF` in float32
+    return { half: +stockHalf.toFixed(6), cos: +Math.cos(stockHalf).toFixed(6), tan, k: Math.fround(1 + Math.fround(t32 * t32)) };
+  }
+  const tan = p * Math.tan(stockHalf);
+  const half = Math.atan(tan);
+  return { half, cos: Math.cos(half), tan, k: 1 + tan * tan };
+}
+
 /** Perspective depth-buffer value (0..1) → linear depth along the light axis. */
 export function linearizeDepth(z, near, far) {
   const ndc = z * 2 - 1;
@@ -70,12 +91,15 @@ export function lightProject(p, light, cfg = FLASH) {
  *   light    { pos, right, up, fwd }
  *   sampleDepth(u, v) → raw 0..1 depth from the shadow map
  */
-export function isLit(p, n, eye, light, sampleDepth, cfg = FLASH) {
+export function isLit(p, n, eye, light, sampleDepth, cfg = FLASH, lightPct = 100) {
   const toL = sub(light.pos, p);
   const d = len(toL);
   if (d > cfg.range) return false;
   const L = [toL[0] / d, toL[1] / d, toL[2] / d];
-  if (-dot(L, light.fwd) < coneCos(cfg)) return false;
+  if (lightPct < 100) {                 // LIGHT DIAMETER below stock: narrower lit cone
+    const c = scaledCone(lightPct, cfg);
+    if (c.half <= 0 || -dot(L, light.fwd) < c.cos) return false;
+  } else if (-dot(L, light.fwd) < coneCos(cfg)) return false;
   let N = n;
   if (dot(N, sub(eye, p)) < 0) N = [-N[0], -N[1], -N[2]];
   const ndl = dot(N, L) / len(N);
@@ -105,8 +129,12 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
     varying vec3 vWorld;
     const float RANGE = ${f(cfg.range)};
     const float NEAR = ${f(cfg.near)};
-    const float CONE_COS = ${coneCos(cfg).toFixed(6)};
-    const float HALF_ANGLE = ${((cfg.coneAngle * Math.PI) / 360).toFixed(6)};
+    // LIGHT DIAMETER: the lit cone is live (uniforms from scaledCone(); at 100%
+    // they equal the old baked constants exactly).
+    uniform float uConeCos;
+    uniform float uHalfAngle;
+    #define CONE_COS uConeCos
+    #define HALF_ANGLE uHalfAngle
     const float BIAS_CONST = ${f(cfg.biasConst)};
     const float BIAS_SLOPE = ${(cfg.biasSlopeTexels * texelScale(cfg)).toExponential(6)};
     const float MAX_SLOPE = ${f(cfg.maxSlope)};
@@ -119,6 +147,7 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
     }
     void main() {
+      if (HALF_ANGLE <= 0.0) discard;   // LIGHT DIAMETER 0%: no lit area (also keeps smoothstep edges ordered)
       vec3 toL = uLightPos - vWorld;
       float d = length(toL);
       vec3 L = toL / d;

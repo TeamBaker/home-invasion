@@ -14,7 +14,7 @@
 
 import * as THREE from 'three';
 import { RoomSense } from '#room';
-import { FLASH, shadowFov, receiverShaders } from '#flashlight';
+import { FLASH, shadowFov, receiverShaders, scaledCone } from '#flashlight';
 import { serializeScan } from '#scandump';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
@@ -582,7 +582,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 11);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 13);
       updateSettingsPanel();
       return;
     }
@@ -620,6 +620,15 @@ addEventListener('keydown', (e) => {
       } else if (settingsCursor === 9) {
         lightBlur = Math.max(0, Math.min(20, lightBlur + (e.code === 'ArrowRight' ? 1 : -1)));
         localStorage.setItem('mrh-light-blur', String(lightBlur));
+        updateSettingsPanel();
+      } else if (settingsCursor === 12) {
+        beamDiameter = Math.max(0, Math.min(100, beamDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
+        localStorage.setItem('mrh-beam-diam', String(beamDiameter));
+        updateBeamGlow();
+        updateSettingsPanel();
+      } else if (settingsCursor === 13) {
+        lightDiameter = Math.max(0, Math.min(100, lightDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
+        localStorage.setItem('mrh-light-diam', String(lightDiameter));
         updateSettingsPanel();
       }
       return;
@@ -681,6 +690,10 @@ const _storedGlow = localStorage.getItem('mrh-beam-glow');
 let beamGlowLevel = _storedGlow === null ? 40 : Math.max(0, Math.min(100, +(_storedGlow) || 0));  // beam visibility (0-100%)
 const _storedOver = localStorage.getItem('mrh-flash-over2');
 let flashOver = _storedOver === null ? 10 : Math.max(0, Math.min(100, Math.round(+(_storedOver) || 0)));  // over reach: white core ends at this % of the falloff distance
+const _storedBeamDiam = localStorage.getItem('mrh-beam-diam');
+let beamDiameter = _storedBeamDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedBeamDiam) || 0)));  // visible beam cone width (% of stock cone diameter)
+const _storedLightDiam = localStorage.getItem('mrh-light-diam');
+let lightDiameter = _storedLightDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedLightDiam) || 0)));  // lit-area cone width (% of stock cone diameter)
 let spotGroup = null;        // light receivers: stencil-only redraw of the room/monster, lit per pixel
 let coneDarkness = null;     // second darkness pass drawn ONLY inside the light spot
 let flashlightOver = null;   // over-bright additive pass inside the light spot
@@ -815,7 +828,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(11, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(13, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -850,6 +863,15 @@ function readInput() {
             } else if (settingsCursor === 9) {
               lightBlur = Math.max(0, Math.min(20, lightBlur + (stickX > 0 ? 1 : -1)));
               localStorage.setItem('mrh-light-blur', String(lightBlur));
+              updateSettingsPanel();
+            } else if (settingsCursor === 12) {
+              beamDiameter = Math.max(0, Math.min(100, beamDiameter + (stickX > 0 ? 5 : -5)));
+              localStorage.setItem('mrh-beam-diam', String(beamDiameter));
+              updateBeamGlow();
+              updateSettingsPanel();
+            } else if (settingsCursor === 13) {
+              lightDiameter = Math.max(0, Math.min(100, lightDiameter + (stickX > 0 ? 5 : -5)));
+              localStorage.setItem('mrh-light-diam', String(lightDiameter));
               updateSettingsPanel();
             }
             settingsStickWasZero = false;
@@ -1278,6 +1300,9 @@ function createFlashlight() {
     uDist: { value: 20 * 0.3048 },
     uOverReach: { value: (flashOver / 100) * flashFalloffFt * 0.3048 },
     uFade: { value: 0.3 },
+    // LIGHT DIAMETER: lit cone (refreshed per frame from scaledCone)
+    uConeCos: { value: scaledCone(lightDiameter).cos },
+    uHalfAngle: { value: scaledCone(lightDiameter).half },
   };
   const visUniforms = (cls) => Object.assign({}, sharedU, { uClass: { value: cls } });
   receiverMat = new THREE.ShaderMaterial({
@@ -1664,7 +1689,12 @@ function updateBeamGlow() {
         depthWrite: false,
         depthTest: false,   // occlusion is the shadow-map test below — the main depth buffer would wrongly stop the beam at furniture while SHINE THRU is on
         side: THREE.BackSide,   // only the sight ray's EXIT crossing draws — exactly one shaded fragment per pixel, so the chord opacity is never composited twice
-        uniforms: Object.assign({}, receiverMat.uniforms, { uOpacity: { value: 0.15 } }),
+        uniforms: Object.assign({}, receiverMat.uniforms, {
+          uOpacity: { value: 0.15 },
+          // BEAM DIAMETER: visible cone width (set in updateBeamGlow)
+          uBeamTan: { value: scaledCone(100).tan },
+          uBeamK: { value: scaledCone(100).k },
+        }),
         vertexShader: `
           varying vec3 vWorld;
           void main() {
@@ -1678,13 +1708,15 @@ function updateBeamGlow() {
           uniform sampler2D uShadow;
           uniform float uDist;
           uniform float uOpacity;
+          uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
+          uniform float uBeamK;     // 1 + uBeamTan²
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
           const float NEAR = ${FLASH.near};
           const float BIAS_CONST = ${FLASH.biasConst};
           const float BIAS_SLOPE = ${beamBiasSlope};
           const float MAX_SLOPE = ${FLASH.maxSlope.toFixed(1)};
-          const float TAN_HALF = ${(Math.tan((FLASH.coneAngle / 2) * Math.PI / 180)).toFixed(6)};
+          #define TAN_HALF uBeamTan
           const float DENSITY = 3.0;                     // full-length chord → 95% of uOpacity
           const vec3 BEAM_COLOR = vec3(1.0, 0.96, 0.86); // warm light-coloured haze
           float linZ(float z) {
@@ -1728,7 +1760,7 @@ function updateBeamGlow() {
             }
             // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
             // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
-            const float K = 1.0 + TAN_HALF * TAN_HALF;
+            float K = uBeamK;   // = 1.0 + TAN_HALF * TAN_HALF
             float A = 1.0 - K * da * da;
             float B = dot(b, rd) - K * wb * da;
             float C = dot(b, b) - K * wb * wb;
@@ -1782,7 +1814,15 @@ function updateBeamGlow() {
   }
   
   if (beamGlow) {
-    beamGlow.visible = flashBeam && flashlightMode;
+    // BEAM DIAMETER: mesh is built for the stock cone; scale its cross-section
+    // (axis = local Z, length untouched) and narrow the analytic cone to match.
+    // 0% = no visible beam (hidden — no zero-scale matrix is ever drawn).
+    const bc = scaledCone(beamDiameter);
+    const bs = beamDiameter / 100;
+    if (bs > 0) beamGlow.scale.set(bs, bs, 1);
+    beamGlow.material.uniforms.uBeamTan.value = bc.tan;
+    beamGlow.material.uniforms.uBeamK.value = bc.k;
+    beamGlow.visible = flashBeam && flashlightMode && beamDiameter > 0;
     beamGlow.material.uniforms.uOpacity.value = (beamGlowLevel / 100) * 0.9;   // BEAM GLOW setting (must read over bright passthrough)
   }
 }
@@ -1963,6 +2003,9 @@ function renderFlashlightShadow(r) {
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
+  const lc = scaledCone(lightDiameter);   // LIGHT DIAMETER: lit cone, fade veil + FLASH OVER ride its edge
+  u.uConeCos.value = lc.cos;
+  u.uHalfAngle.value = lc.half;
   _lightFrustum.setFromProjectionMatrix(u.uLightVP.value);
 
   // 2. Mirror the light targets (room occluders + floor + monster) — matrices are fresh here.
@@ -2096,7 +2139,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 758;
+  settingsCanvas.height = 874;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2106,7 +2149,7 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036), mat);
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 874 / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
@@ -2118,7 +2161,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 758;
+  const W = 512, H = 874;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2142,7 +2185,9 @@ function updateSettingsPanel() {
     { text: 'FLASH OVER: ' + flashOver + '%', y: 524 },
     { text: 'LIGHT BLUR: ' + lightBlur, y: 582 },
     { text: 'BLUR DYNAMIC ONLY: ' + (blurDynOnly ? 'ON' : 'OFF'), y: 640 },
-    { text: saveScanStatus || 'SAVE SCAN', y: 698, fit: true }
+    { text: saveScanStatus || 'SAVE SCAN', y: 698, fit: true },
+    { text: 'BEAM DIAMETER: ' + beamDiameter + '%', y: 756 },
+    { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
