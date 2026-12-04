@@ -1549,17 +1549,17 @@ function createFlashlight() {
         if (isRight > 0.5) { vis = texture2D(uVisTex2, uv); blur = texture2D(uVisBlurTex2, uv); }
         else { vis = texture2D(uVisTex, uv); blur = texture2D(uVisBlurTex, uv); }
         float classM = max(vis.b, 1.0 - uDynOnly);
+        // A = light with the FLASH FADE dark veil already applied (premultiplied
+        // by 1 - veil in the receiver, so filtering can't split them at the edge).
         float visibility = mix(vis.a, blur.a, classM);
-        float veil = mix(vis.r, blur.r, classM);   // FLASH FADE dark veil (0 in the core)
         
         // Base darkness level
         float baseDarkness = 1.0 - (uRoomBrightness / 100.0);
         
-        // Apply mask strength and visibility — the light at FULL strength...
-        float litOpacity = baseDarkness * (1.0 - (uMaskStrength / 100.0) * visibility);
-        // ...then the edge veil fades the darkness back IN over it (the light never dims;
-        // the veil's opacity does the transition, reaching room darkness at the cone edge).
-        float finalOpacity = mix(litOpacity, baseDarkness, veil);
+        // Apply mask strength and visibility. Equivalent to the light at FULL
+        // strength with the edge veil fading the darkness back IN over it
+        // (mix(lit, base, veil)) — reaching room darkness exactly at the cone edge.
+        float finalOpacity = baseDarkness * (1.0 - (uMaskStrength / 100.0) * visibility);
         
         gl_FragColor = vec4(0.0, 0.0, 0.0, finalOpacity);
       }
@@ -1620,9 +1620,9 @@ function createFlashlight() {
           if (isRight > 0.5) { vis = texture2D(uVisTex2, uv); blur = texture2D(uVisBlurTex2, uv); }
           else { vis = texture2D(uVisTex, uv); blur = texture2D(uVisBlurTex, uv); }
           float classM = max(vis.b, 1.0 - uDynOnly);
-          // FLASH FADE veil sits OVER the white too (this pass draws after coneDarkness).
-          float veil = mix(vis.r, blur.r, classM);
-          float overAmt = mix(vis.g, blur.g, classM) * (uMaskStrength / 100.0) * (1.0 - veil);
+          // FLASH FADE veil sits OVER the white too: G is premultiplied by 1 - veil
+          // in the receiver (same edge alignment as the darkness).
+          float overAmt = mix(vis.g, blur.g, classM) * (uMaskStrength / 100.0);
           gl_FragColor = vec4(vec3(1.0), overAmt);
         }
       `,

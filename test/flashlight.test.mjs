@@ -478,3 +478,55 @@ test('receiver GLSL: lit cone is live (LIGHT DIAMETER uniforms), fade veil rides
   // early 0% discard comes before the smoothstep (edge0 == edge1 is undefined in GLSL)
   assert.ok(fragmentShader.indexOf('HALF_ANGLE <= 0.0') < fragmentShader.indexOf('smoothstep('));
 });
+
+// ─────────────── FLASH FADE edge alignment (no ring outside the fade) ───────────────
+
+test('FLASH FADE veil is folded into the light: filtering the vis field leaves no ring at the cone edge', async () => {
+  const { fragmentShader } = receiverShaders();
+  assert.ok(fragmentShader.includes('visibility * unveiled'), 'A premultiplied by 1 - veil');
+  assert.ok(fragmentShader.includes('overShape * unveiled'), 'G premultiplied by 1 - veil');
+  // Downstream must not apply the veil a second time from the R channel.
+  const { readFileSync } = await import('node:fs');
+  const main = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8');
+  assert.ok(!/vis\.r|blur\.r/.test(main), 'darkness / over passes do not read the veil channel');
+  assert.ok(!main.includes('mix(litOpacity, baseDarkness, veil)'), 'veil not re-composited');
+
+  // Numeric model of the receiver → bilinear vis texture → darkness pass along a
+  // radius crossing the cone edge (texels outside the cone are discarded = cleared 0).
+  const smooth = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+  for (const lightPct of [100, 60, 20]) {
+    for (const fade of [0.05, 0.3, 1]) {
+      const c = scaledCone(lightPct);
+      const innerCos = Math.cos(c.half * (1 - 0.75 * fade));
+      const texel = (ang) => {            // one vis texel at angle `ang` off the axis
+        const cd = Math.cos(ang);
+        if (cd < c.cos) return null;      // discarded → cleared
+        const veil = 1 - smooth(c.cos, innerCos, cd);
+        if (veil >= 1) return null;
+        const a = 0.9;                    // distance falloff
+        return { veilR: veil, a, A: a * (1 - veil) };
+      };
+      // fewer texels across the edge = coarser vis texture (grazing wall): 3..400
+      for (const n of [3, 10, 50, 400]) {
+        const step = c.half / n;
+        const tex = [];
+        for (let i = 0; i <= n + 2; i++) tex.push(texel(i * step + step * 0.37));
+        const lastLit = tex.findLastIndex((t) => t);
+        if (lastLit < 0) continue;
+        const L = tex[lastLit];
+        const op = (t) => 1 - (t ? t.A : 0);                     // fixed: base·(1 - m·A'), base = m = 1
+        const opOld = (r, a) => (1 - a) * (1 - r) + r;          // old: mix(1 - a, 1, r) on separately filtered r, a
+        for (let f = 0; f <= 1; f += 0.125) {                    // sample between last lit texel and the cleared one
+          const filtered = (1 - f) * op(L) + f * op(null);
+          assert.ok(filtered >= op(L) - 1e-12, `${lightPct}%/${fade}/${n}: no extra mask removal past the lit edge`);
+        }
+        if (fade >= 0.3 && n >= 50) {
+          // guard: the old separate filtering DID leave a brighter ring there
+          const f = 0.5;
+          const old = opOld((1 - f) * L.veilR, (1 - f) * L.a);
+          assert.ok(old < opOld(L.veilR, L.a) - 0.05, 'old composite had the ring');
+        }
+      }
+    }
+  }
+});

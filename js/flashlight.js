@@ -197,8 +197,18 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       float overShape = shape * clamp(1.0 - d / uOverReach, 0.0, 1.0) * step(0.0001, uOverReach);
       // B = surface class: 1 = dynamic mesh (furniture), 0 = structure
       // (walls / floor / ceiling / monster). Gates where the blur applies.
-      // R = edge dark-veil opacity (FLASH FADE), drawn over the light downstream.
-      gl_FragColor = vec4(veil, overShape, uClass, visibility);
+      // The FLASH FADE veil is folded INTO the light here (A and G are
+      // premultiplied by 1 - veil) instead of being composited downstream from
+      // a separate channel. Per pixel the result is identical
+      // (mix(base·(1-m·a), base, veil) == base·(1 - m·a·(1-veil))), but the
+      // vis texture is bilinearly filtered (and blurred) at a lower resolution
+      // than the eye buffer: filtering light and veil SEPARATELY across the
+      // cone edge mixed "lit, fully veiled" with "unlit, no veil" into "half
+      // lit, half veiled" — a thin ring of mask removal just outside the fade.
+      // The product filters to ~0 there, so the fade ends exactly at the edge.
+      // R = veil opacity (diagnostic only — already applied to A and G).
+      float unveiled = 1.0 - veil;
+      gl_FragColor = vec4(veil, overShape * unveiled, uClass, visibility * unveiled);
     }`;
   return { vertexShader, fragmentShader };
 }
