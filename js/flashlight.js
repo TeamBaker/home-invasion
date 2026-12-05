@@ -51,6 +51,24 @@ export function scaledCone(pct, cfg = FLASH) {
   return { half, cos: Math.cos(half), tan, k: 1 + tan * tan };
 }
 
+/**
+ * Per-frame form of scaledCone(): returns `(pct) → cone | null` that yields the
+ * scaledCone(pct, cfg) values only when `pct` CHANGED since the last call (a
+ * slider moved) and null otherwise. scaledCone() allocates a fresh object (plus
+ * toFixed strings at 100%) on every call — run from the render loop that was
+ * steady garbage every frame, i.e. periodic GC stutter. The steady state here is
+ * one integer compare: nothing allocated, nothing (not even a double) boxed, in
+ * any JIT tier; the caller writes its uniforms only when it gets a cone.
+ */
+export function coneOnChange(cfg = FLASH) {
+  let last = NaN;
+  return (pct) => {
+    if (pct === last) return null;
+    last = pct;
+    return scaledCone(pct, cfg);
+  };
+}
+
 /** Perspective depth-buffer value (0..1) → linear depth along the light axis. */
 export function linearizeDepth(z, near, far) {
   const ndc = z * 2 - 1;

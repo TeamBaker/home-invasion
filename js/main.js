@@ -14,7 +14,7 @@
 
 import * as THREE from 'three';
 import { RoomSense } from '#room';
-import { FLASH, shadowFov, receiverShaders, scaledCone } from '#flashlight';
+import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
@@ -2035,6 +2035,8 @@ function _syncFloorProxies() {
   }
 }
 
+const _lightConeChange = coneOnChange();        // LIGHT DIAMETER cone, recomputed only when the slider moves
+const _innerLightConeChange = coneOnChange();   // INNER LIGHT DIAMETER cone, likewise
 function renderFlashlightShadow(r) {
   if (!shadowRT || !flashlightModel) return;
 
@@ -2049,13 +2051,14 @@ function renderFlashlightShadow(r) {
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
-  const lc = scaledCone(lightDiameter);   // LIGHT DIAMETER: lit cone, fade veil + FLASH OVER ride its edge
-  u.uConeCos.value = lc.cos;
-  u.uHalfAngle.value = lc.half;
+  // Cone uniforms are refreshed only when a slider changed (coneOnChange → null
+  // otherwise): no per-frame allocation — a scaledCone() per frame was steady
+  // garbage, i.e. periodic GC stutter.
+  const lc = _lightConeChange(lightDiameter);   // LIGHT DIAMETER: lit cone, fade veil + FLASH OVER ride its edge
+  if (lc) { u.uConeCos.value = lc.cos; u.uHalfAngle.value = lc.half; }
   // INNER LIGHT DIAMETER: inner lit cone (clamped to never exceed outer light)
-  const innerLc = scaledCone(Math.min(lightDiameter, innerLightDiameter));
-  u.uInnerConeCos.value = innerLc.cos;
-  u.uInnerHalfAngle.value = innerLc.half;
+  const innerLc = _innerLightConeChange(Math.min(lightDiameter, innerLightDiameter));
+  if (innerLc) { u.uInnerConeCos.value = innerLc.cos; u.uInnerHalfAngle.value = innerLc.half; }
   _lightFrustum.setFromProjectionMatrix(u.uLightVP.value);
 
   // 2. Mirror the light targets (room occluders + floor + monster) — matrices are fresh here.
