@@ -29,6 +29,7 @@ const setOut = (out, x, z, mode) => { out.x = x; out.z = z; out.mode = mode; ret
 // 8-neighbourhood: [dx, dz]
 const NB = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
 const NBX = Int32Array.from(NB, (d) => d[0]), NBZ = Int32Array.from(NB, (d) => d[1]);   // same order, flat
+const PATH_STEPS = 120, PATH_CAP = PATH_STEPS + 2;   // flow-field cells followed per steer() + start + target
 
 export class NavGrid {
   constructor(opts = {}) {
@@ -39,10 +40,17 @@ export class NavGrid {
     Object.assign(this, opts);
     this.ok = false;
     this.version = 0;
-    this.path = [];         // last planned path (array of {x,z}) — for debug drawing
+    // Last planned path, for debug drawing: path[0..pathN). Fixed-size pools that never change
+    // length — a JS array emptied and refilled with varying lengths is trimmed and regrown by V8
+    // (garbage every frame on the long routes of a fine grid).
+    this.path = Array.from({ length: PATH_CAP }, () => ({ x: 0, z: 0 }));
+    this.pathN = 0;
+    this._cells = new Int32Array(PATH_CAP);
+    this._seg = new Float64Array(5);   // lineFree scratch
     this.targetCell = -1;
     this.targetVersion = -1;
     this.targetIsPlayer = false;
+    this.targetMapped = false;   // target is the player or a stand-in right next to them on mapped floor
     this.lastTargetCell = -1;
     this.lastTargetX = 0;
     this.lastTargetZ = 0;
@@ -126,6 +134,8 @@ export class NavGrid {
 
     this.dist = new Int32Array(n).fill(-1);
     this.queue = new Int32Array(n);
+    this.adist = new Int32Array(n).fill(-1);   // BFS from the monster (approach routing), see _approach()
+    this.aFrom = -1; this.aTarget = -1; this.aVersion = -1; this.aCell = -1; this.aWp = -1;
     this.targetCell = -1;
     this.ok = true;
     this.version++;
@@ -172,21 +182,54 @@ export class NavGrid {
     return raw ? this.raw[k] === FREE : this.block[k] === 0;
   }
 
-  /** Straight line a→b stays passable. Samples within `skipEnd` metres of b are ignored. */
+  /** Straight line a→b stays passable. Samples within `skipEnd` metres of b are ignored.
+   *  Exact grid traversal: every cell the segment touches is tested (sampling every half cell
+   *  missed the corners of cells it clipped; he then picked a waypoint he could not walk to
+   *  and ground against that corner). The cell containing a is not tested (he is in it). */
   lineFree(ax, az, bx, bz, raw = false, skipEnd = 0) {
     if (!this.ok) return true;
-    const len = Math.hypot(bx - ax, bz - az);
-    const steps = Math.ceil(len / (this.cell * 0.5));
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
-      if ((1 - t) * len < skipEnd) break;
-      if (!this.passable(ax + (bx - ax) * t, az + (bz - az) * t, raw)) return false;
+    // Arguments go through a Float64Array: the traversal is too big to inline, and computed
+    // doubles passed to a non-inlined call are boxed — garbage on every steer().
+    const S = this._seg;
+    S[0] = ax; S[1] = az; S[2] = bx; S[3] = bz; S[4] = skipEnd;
+    return this._lineFree(raw);
+  }
+  _lineFree(raw) {
+    const S = this._seg, ax = S[0], az = S[1], skipEnd = S[4];
+    const dx = S[2] - ax, dz = S[3] - az;
+    const len = Math.sqrt(dx * dx + dz * dz);   // not Math.hypot: its variadic call allocates per call
+    const tEnd = len > 0 ? 1 - skipEnd / len : 0;
+    if (tEnd <= 0) return true;
+    const c = this.cell;
+    const fx = (ax - this.minX) / c, fz = (az - this.minZ) / c;
+    let cx = Math.floor(fx), cz = Math.floor(fz);
+    const sx = dx > 0 ? 1 : dx < 0 ? -1 : 0, sz = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+    const ddx = sx ? c / Math.abs(dx) : Infinity, ddz = sz ? c / Math.abs(dz) : Infinity;   // t per cell
+    let tx = sx > 0 ? (cx + 1 - fx) * ddx : sx < 0 ? (fx - cx) * ddx : Infinity;
+    let tz = sz > 0 ? (cz + 1 - fz) * ddz : sz < 0 ? (fz - cz) * ddz : Infinity;
+    for (let i = 0; i < 100000; i++) {
+      const t = tx < tz ? tx : tz;
+      if (t > tEnd) return true;
+      if (tx < tz - 1e-12) { cx += sx; tx += ddx; }
+      else if (tz < tx - 1e-12) { cz += sz; tz += ddz; }
+      else {   // exactly through a grid corner: both side cells count (no squeezing past a corner)
+        if (!this._cellOk(cx + sx, cz, raw) || !this._cellOk(cx, cz + sz, raw)) return false;
+        cx += sx; cz += sz; tx += ddx; tz += ddz;
+      }
+      if (!this._cellOk(cx, cz, raw)) return false;
     }
     return true;
   }
+  _cellOk(cx, cz, raw) {
+    if (cx < 0 || cz < 0 || cx >= this.w || cz >= this.h) return !this.outsideBlocked;
+    const k = cz * this.w + cx;
+    return raw ? this.raw[k] === FREE : this.block[k] === 0;
+  }
 
-  /** Closest non-blocked cell within maxR metres, or -1. */
-  nearestFreeCell(x, z, maxR = 2) {
+  /** Closest non-blocked cell within maxR metres, or -1. seen=true: only cells with a straight
+   *  obstacle-free (raw) line to (x,z) — never the far side of a table / couch / wall. The last
+   *  cell before (x,z) is not tested: it may itself be occupied (hugging / inside new geometry). */
+  nearestFreeCell(x, z, maxR = 2, seen = false) {
     if (!this.ok) return -1;
     const c = this.cell, r = Math.ceil(maxR / c);
     const cx = Math.floor((x - this.minX) / c), cz = Math.floor((z - this.minZ) / c);
@@ -195,8 +238,8 @@ export class NavGrid {
       for (let xx = Math.max(0, cx - r); xx <= Math.min(this.w - 1, cx + r); xx++) {
         const k = zz * this.w + xx;
         if (this.block[k]) continue;
-        const d = (this.centerX(k) - x) ** 2 + (this.centerZ(k) - z) ** 2;
-        if (d < bestD && d <= maxR * maxR) { bestD = d; best = k; }
+        const ex = this.minX + (xx + 0.5) * c - x, ez = this.minZ + (zz + 0.5) * c - z, d = ex * ex + ez * ez;
+        if (d < bestD && d <= maxR * maxR && (!seen || this._lineFreeCell(k, x, z, true, c))) { bestD = d; best = k; }
       }
     }
     return best;
@@ -207,11 +250,20 @@ export class NavGrid {
   setTarget(x, z) {
     if (!this.ok) return;
     let k = this.cellOf(x, z);
-    let isPlayer = false;
+    let isPlayer = false, mapped = false;
     if (k >= 0 && !this.block[k]) {
-      isPlayer = true;
+      isPlayer = mapped = true;
     } else {
-      k = this.nearestFreeCell(x, z, 1.5);
+      // Player inside a margin (hugging furniture / a wall): stand-in cell on THEIR side of it.
+      // A cell behind the object made him walk round to its back and grind into it.
+      const k0 = k;
+      if (k0 >= 0 && k0 === this.fbCell && this.fbVersion === this.version) k = this.fbFree;   // same spot: cached
+      else {
+        k = this.nearestFreeCell(x, z, 1.5, true);
+        if (k < 0) k = this.nearestFreeCell(x, z, 1.5);
+        this.fbCell = k0; this.fbVersion = this.version; this.fbFree = k;
+      }
+      mapped = k >= 0 && k0 >= 0 && this.raw[k0] !== OUTSIDE;
       if (k < 0 && this.lastTargetCell >= 0) {
         // Player is in unmapped space: keep chasing the last known target (by position,
         // since cell indices change when the grid rebuilds). Drop it if now blocked.
@@ -222,9 +274,11 @@ export class NavGrid {
     }
     if (k >= 0) {
       this.lastTargetCell = k;
-      this.lastTargetX = this.centerX(k);
-      this.lastTargetZ = this.centerZ(k);
+      const kx = k % this.w;   // centre of k, computed in place (see _ptCell)
+      this.lastTargetX = this.minX + (kx + 0.5) * this.cell;
+      this.lastTargetZ = this.minZ + ((k - kx) / this.w + 0.5) * this.cell;
     }
+    this.targetMapped = mapped;
     if (k === this.targetCell && this.targetVersion === this.version && isPlayer === this.targetIsPlayer) return;
     this.targetIsPlayer = isPlayer;
     this.targetCell = k;
@@ -263,13 +317,40 @@ export class NavGrid {
     return this.dist[k] < 0 ? Infinity : this.dist[k] * this.cell;
   }
 
-  /** Path point from a per-grid pool (steer runs every frame; no per-frame garbage). */
+  /** Append to the pooled path (steer runs every frame; no per-frame garbage). */
   _pt(x, z) {
-    const pool = this._pool || (this._pool = []);
-    const p = pool[this._poolN] || (pool[this._poolN] = { x: 0, z: 0 });
-    this._poolN++;
+    if (this.pathN >= PATH_CAP) return;
+    const p = this.path[this.pathN++];
     p.x = x; p.z = z;
-    return p;
+  }
+  // Cell-index forms of _pt / setOut / lineFree. steer() is too big for V8 to inline
+  // centerX()/centerZ() into, and a double returned from a call that is not inlined is boxed
+  // (garbage); these compute the centre where it is stored.
+  _ptCell(k) {
+    if (this.pathN >= PATH_CAP) return;
+    const p = this.path[this.pathN++], x = k % this.w;
+    p.x = this.minX + (x + 0.5) * this.cell; p.z = this.minZ + ((k - x) / this.w + 0.5) * this.cell;
+  }
+  _outCell(out, k, mode) {   // via the path pool (the centre is also the path's last point)
+    this._ptCell(k);
+    const p = this.path[this.pathN - 1];
+    return setOut(out, p.x, p.z, mode);
+  }
+  /** lineFree from the centre of cell k (a) to (bx,bz). */
+  _lineFreeCell(k, bx, bz, raw, skipEnd) {
+    if (!this.ok) return true;
+    const S = this._seg, x = k % this.w;
+    S[0] = this.minX + (x + 0.5) * this.cell; S[1] = this.minZ + ((k - x) / this.w + 0.5) * this.cell;
+    S[2] = bx; S[3] = bz; S[4] = skipEnd;
+    return this._lineFree(raw);
+  }
+  /** lineFree from (ax,az) to the centre of cell k. */
+  _lineFreeToCell(ax, az, k) {
+    if (!this.ok) return true;
+    const S = this._seg, x = k % this.w;
+    S[0] = ax; S[1] = az;
+    S[2] = this.minX + (x + 0.5) * this.cell; S[3] = this.minZ + ((k - x) / this.w + 0.5) * this.cell; S[4] = 0;
+    return this._lineFree(false);
   }
 
   /**
@@ -277,31 +358,42 @@ export class NavGrid {
    * Returns {x, z, mode}:
    *   'direct'  — clear line to the target, go straight
    *   'path'    — farthest visible point along the flow-field path
-   *   'escape'  — monster is inside an obstacle's margin, get out first
-   *   'blocked' — no route exists; head straight and let collision slide it
+   *   'escape'   — monster is inside an obstacle's margin, get out first
+   *   'approach' — the target is in a part of the map he cannot reach (behind furniture, a
+   *                gap narrower than his body): walk to the reachable spot closest to it and
+   *                hold there. (Heading straight at it ground him into the furniture.)
+   *   'blocked'  — he is off the grid entirely; head straight and let collision slide it
    */
   steer(mx, mz, tx, tz, out = {}) {
-    this.path.length = 0;
-    this._poolN = 0;
+    this.pathN = 0;
     if (!this.ok) return setOut(out, tx, tz, 'direct');
     const mk = this.cellOf(mx, mz);
     if (mk >= 0 && this.block[mk]) {
-      const f = this.nearestFreeCell(mx, mz, 3);
-      if (f >= 0) return setOut(out, this.centerX(f), this.centerZ(f), 'escape');
+      // Out the side he can actually walk out of — not through the object onto its far side.
+      let f = this.nearestFreeCell(mx, mz, 3, true);
+      if (f < 0) f = this.nearestFreeCell(mx, mz, 3);
+      if (f >= 0) return this._outCell(out, f, 'escape');
     }
-    if (this.lineFree(mx, mz, tx, tz, false, this.radius + this.cell)) {
-      this.path.push(this._pt(mx, mz), this._pt(tx, tz));
+    // The body-margin test skips the last stretch (you may stand inside a margin); the raw test
+    // makes sure nothing scanned sits in that stretch — else he walked into it, not round it.
+    // (Segment written straight into the lineFree scratch: no computed double crosses a call.)
+    const S = this._seg;
+    S[0] = mx; S[1] = mz; S[2] = tx; S[3] = tz; S[4] = this.radius + this.cell;
+    let clear = this._lineFree(false);
+    if (clear) { S[4] = this.cell; clear = this._lineFree(true); }
+    if (clear) {
+      this._pt(mx, mz); this._pt(tx, tz);
       return setOut(out, tx, tz, 'direct');
     }
-    if (mk < 0 || this.dist[mk] < 0) return setOut(out, tx, tz, 'blocked');
+    if (mk < 0) return setOut(out, tx, tz, 'blocked');
+    if (this.dist[mk] < 0) return this._approach(mk, mx, mz, tx, tz, out);
 
     // Follow the gradient down to the target, then string-pull to the farthest visible point.
-    const { w, h, dist, block } = this;
-    const cells = this._cells || (this._cells = []);
-    cells.length = 0;
-    cells.push(mk);
-    let cur = mk;
-    for (let i = 0; i < 120 && dist[cur] > 0; i++) {
+    const { w, h, dist, block, minX, minZ, cell: c } = this;
+    const cells = this._cells;
+    let nc = 0, cur = mk;
+    cells[nc++] = mk;
+    for (let i = 0; i < PATH_STEPS && dist[cur] > 0; i++) {
       const x0 = cur % w, z0 = (cur - x0) / w;
       let best = -1, bestD = dist[cur], bestE = Infinity;
       for (let q = 0; q < 8; q++) {
@@ -310,25 +402,84 @@ export class NavGrid {
         const nk = zz * w + xx;
         if (block[nk] || dist[nk] < 0) continue;
         if (dx && dz && (block[z0 * w + xx] || block[zz * w + x0])) continue;
-        const e = (this.centerX(nk) - tx) ** 2 + (this.centerZ(nk) - tz) ** 2;  // tie-break toward target
+        const ex = minX + (xx + 0.5) * c - tx, ez = minZ + (zz + 0.5) * c - tz, e = ex * ex + ez * ez;  // tie-break toward target
         if (dist[nk] < bestD || (dist[nk] === bestD && best >= 0 && e < bestE)) { best = nk; bestD = dist[nk]; bestE = e; }
       }
       if (best < 0) break;
-      cells.push(best); cur = best;
+      cells[nc++] = best; cur = best;
     }
-    for (let i = 0; i < cells.length; i++) this.path.push(this._pt(this.centerX(cells[i]), this.centerZ(cells[i])));
-    this.path[0] = this._pt(mx, mz);
-    if (dist[cur] === 0) this.path.push(this._pt(tx, tz));
+    this._pt(mx, mz);
+    for (let i = 1; i < nc; i++) this._ptCell(cells[i]);
+    if (dist[cur] === 0) this._pt(tx, tz);
 
-    for (let i = this.path.length - 1; i > 0; i--) {
+    for (let i = this.pathN - 1; i > 0; i--) {
       const p = this.path[i];
-      const isTarget = i === this.path.length - 1 && dist[cur] === 0;
-      if (this.lineFree(mx, mz, p.x, p.z, false, isTarget ? this.radius + this.cell : 0)) {
-        return setOut(out, p.x, p.z, 'path');
-      }
+      const isTarget = i === this.pathN - 1 && dist[cur] === 0;
+      S[0] = mx; S[1] = mz; S[2] = p.x; S[3] = p.z; S[4] = isTarget ? this.radius + c : 0;
+      let ok = this._lineFree(false);
+      if (ok && isTarget) { S[4] = c; ok = this._lineFree(true); }
+      if (ok) return setOut(out, p.x, p.z, 'path');
     }
-    const p = this.path[Math.min(1, this.path.length - 1)];
+    // Already at the stand-in cell and you are past something scanned (inside clutter / behind
+    // an edge): wait at its centre rather than push into it.
+    if (dist[mk] === 0) return this._outCell(out, mk, 'path');
+    const p = this.path[Math.min(1, this.pathN - 1)];
     return setOut(out, p.x, p.z, 'path');
+  }
+
+  /**
+   * Target unreachable from the monster's cell: BFS over HIS part of the map (cached until he
+   * changes cell, the target changes or the grid rebuilds), pick the cell closest to the target,
+   * walk there along that field and stand still once there. Allocation-free.
+   */
+  _approach(mk, mx, mz, tx, tz, out) {
+    const { w, h, adist, block, queue, minX, minZ, cell: c } = this, n = adist.length;
+    if (this.aFrom !== mk || this.aTarget !== this.targetCell || this.aVersion !== this.version) {
+      this.aFrom = mk; this.aTarget = this.targetCell; this.aVersion = this.version;
+      adist.fill(-1);
+      let head = 0, tail = 0, best = mk, bestE = Infinity, bestD = 0;
+      adist[mk] = 0; queue[tail++] = mk;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % w, ex = minX + (cx + 0.5) * c - tx, ez = minZ + ((cur - cx) / w + 0.5) * c - tz, e = ex * ex + ez * ez;
+        if (e < bestE - 1e-9 || (e < bestE + 1e-9 && adist[cur] < bestD)) { best = cur; bestE = e; bestD = adist[cur]; }
+        const x0 = cur % w, z0 = (cur - x0) / w, d = adist[cur] + 1;
+        for (let q = 0; q < 8; q++) {
+          const dx = NBX[q], dz = NBZ[q], xx = x0 + dx, zz = z0 + dz;
+          if (xx < 0 || zz < 0 || xx >= w || zz >= h) continue;
+          const nk = zz * w + xx;
+          if (block[nk] || adist[nk] >= 0) continue;
+          if (dx && dz && (block[z0 * w + xx] || block[zz * w + x0])) continue;
+          adist[nk] = d; queue[tail++] = nk;
+        }
+      }
+      this.aCell = best;
+      // Waypoint: walk the field back from the goal (strictly decreasing adist); the first
+      // cell he can see in a straight line is the farthest visible point of the route.
+      let cur = best, wp = best;
+      for (let i = 0; i < n && adist[cur] > 0; i++) {
+        if (this._lineFreeToCell(mx, mz, cur)) { wp = cur; break; }
+        const x0 = cur % w, z0 = (cur - x0) / w;
+        let next = -1;
+        for (let q = 0; q < 8; q++) {
+          const dx = NBX[q], dz = NBZ[q], xx = x0 + dx, zz = z0 + dz;
+          if (xx < 0 || zz < 0 || xx >= w || zz >= h) continue;
+          const nk = zz * w + xx;
+          if (adist[nk] !== adist[cur] - 1) continue;
+          if (dx && dz && (block[z0 * w + xx] || block[zz * w + x0])) continue;
+          next = nk; break;
+        }
+        if (next < 0) break;
+        cur = wp = next;
+      }
+      this.aWp = wp;
+    }
+    const goal = this.aCell, wp = this.aWp;
+    this._pt(mx, mz);
+    if (goal === mk) return setOut(out, mx, mz, 'approach');   // there: hold, don't grind into what is in the way
+    this._ptCell(wp);
+    if (wp !== goal) this._ptCell(goal);
+    return this._outCell(out, wp, 'approach');
   }
 
   /** Move with axis-separated sliding collision. Returns [x, z]. */

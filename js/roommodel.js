@@ -592,7 +592,11 @@ export class RoomModel {
   /** hooks: { planeAdded(rec), planeRemoved(rec) } — for visualization. */
   constructor(hooks = {}) {
     this.hooks = hooks;
-    this.nav = new NavGrid({ cell: 0.15, radius: 0.18 });
+    // Body radius 0.12 m on a 0.10 m grid: the grid inflates by whole cells, so the old
+    // 0.18 m on 0.15 m cells kept his centre 0.23-0.38 m off anything scanned — he caught on
+    // gaps his slim body visibly fits (and the house split into islands he could not leave).
+    // Now 0.15-0.25 m: about his torso half-width plus a hand.
+    this.nav = new NavGrid({ cell: 0.10, radius: 0.12 });
     this.planes = new Map();   // XRPlane → record
     this.meshes = new Map();   // XRMesh → record
     this.reset();

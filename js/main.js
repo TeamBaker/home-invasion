@@ -394,7 +394,7 @@ class Monster {
     this.root = new THREE.Group();
     this.body = new THREE.Group();
     this.root.add(this.body);
-    this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit 0.18 m clearance
+    this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit his slim nav body (0.12 m radius)
 
     const hipY = 1.24;
     this.hips = new THREE.Group();
@@ -1065,7 +1065,9 @@ function updateMonster(dt) {
   const dist = Math.hypot(dx, dz);
 
   // Caught — but not through a wall.
-  if (dist < CFG.catchDistance && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true)) { triggerGameOver(); return; }
+  // Your own cell is not tested: standing against a table / bed edge you are often inside a
+  // scanned cell, and that made you uncatchable — he ground against it at arm's length.
+  if (dist < CFG.catchDistance && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell)) { triggerGameOver(); return; }
 
   // Is the player looking roughly toward it? (We only relocate it when unseen.)
   _v.set(monster.root.position.x - headPos.x, 0, monster.root.position.z - headPos.z).normalize();
@@ -1093,7 +1095,7 @@ function updateMonster(dt) {
     sx /= sl; sz /= sl;
     const step = Math.min(speed * dt, wp.mode === 'direct' ? dist : sl + speed * dt);
     // Final lunge: within arm's reach with a clear line, ignore the body-radius margin.
-    const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true);
+    const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell);
     const [nx, nz] = wp.mode === 'escape' ? [_mL.x + sx * step, _mL.z + sz * step]
       : nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge);
     moved = Math.hypot(nx - _mL.x, nz - _mL.z);
@@ -1103,7 +1105,9 @@ function updateMonster(dt) {
 
   // Progress check: if the walking distance to you isn't shrinking, it's stuck.
   const expected = speed * dt;
-  stuckTime = (nav.targetIsPlayer && (wp.mode === 'blocked' || moved < expected * 0.25)) ? stuckTime + dt : Math.max(0, stuckTime - dt * 2);
+  // 'approach' = you are somewhere he cannot path to; he waits at the closest reachable spot and,
+  // once out of view for stuckRespawn, reappears on your side (only ever into mapped floor).
+  stuckTime = (nav.targetMapped && (wp.mode === 'blocked' || moved < expected * 0.25)) ? stuckTime + dt : Math.max(0, stuckTime - dt * 2);
 
   // Stand on the detected floor and turn to face the direction of travel (in world space).
   _mL.y = room.floorAt(_mL.x, _mL.z);
@@ -1111,7 +1115,7 @@ function updateMonster(dt) {
   const yaw = Math.atan2(faceX, faceZ) + roomYaw();
   monster.root.rotation.y = lerpAngle(monster.root.rotation.y, yaw, 1 - Math.exp(-6 * dt));
   monster.animate(dt, Math.max(moved / Math.max(dt, 1e-4), 0.15), dist);
-  if (room.debug) room.drawPath(nav.path);
+  if (room.debug) room.drawPath(nav.path, nav.pathN);
 
   const tension = clamp(1 - (dist - 0.8) / 7, 0, 1);
   audio.setTension(tension, dt);

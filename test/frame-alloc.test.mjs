@@ -78,3 +78,58 @@ test('render-loop flashlight pass stays allocation-free in source (no per-frame 
   assert.ok(!/\.toFixed\(/.test(body), 'no string formatting per frame');
   assert.ok(!/\bnew\s+[A-Z]/.test(body), 'no object construction per frame');
 });
+
+// Monster nav runs every frame (setTarget + steer). A continuous chase on the user's real scan,
+// through every steering mode. Allocation is attributed with V8's sampling heap profiler to
+// code in navgrid.js (call wrappers are kept out of line so nav allocations cannot hide in the
+// harness frame, and harness allocations cannot be blamed on nav).
+test('monster nav per frame (setTarget + steer on the real scan, all modes) allocates nothing', async () => {
+  const { Session } = await import('node:inspector/promises');
+  const { NavGrid } = await import('../js/navgrid.js');
+  const { RoomModel } = await import('../js/roommodel.js');
+  setFlagsFromString('--allow-natives-syntax');
+  const noInline = runInNewContext('(f) => %NeverOptimizeFunction(f)');
+  const fx = JSON.parse(readFileSync(new URL('./fixtures/real-house-nav.json', import.meta.url), 'utf8'));
+  const sh = new RoomModel().nav, g = new NavGrid({ cell: sh.cell, radius: sh.radius });
+  g.build({ ...fx, points: Float32Array.from(fx.points) }, { x: 0, z: 0 });
+  const stand = [];
+  for (let k = 0; k < g.raw.length; k++) if (g.raw[k] === 0) stand.push(k);
+  const P = [];
+  for (let i = 0; i < 61; i++) { const k = stand[(i * 2654435761 >>> 0) % stand.length]; P.push(g.centerX(k), g.centerZ(k)); }
+  const out = { x: 0, z: 0, mode: '' }, pos = { x: 0.5, z: 0.5 }, modes = new Set();
+  const target = (x, z) => g.setTarget(x, z), steer = (x, z, tx, tz) => g.steer(x, z, tx, tz, out);
+  noInline(target); noInline(steer);
+  let f = 0, pi = 0;
+  const respawn = () => { g.setTarget(P[pi], P[pi + 1]); const p = g.pickSpawn(P[pi], P[pi + 1], 1, 0, 6); pos.x = p.x; pos.z = p.z; };
+  respawn();
+  const frame = () => {
+    if (++f % 288 === 0) { pi = (pi + 2) % P.length; if (f % 1440 === 0) return 0; }   // player moves on every 4 s; warm-up respawns every 20 s
+    target(P[pi], P[pi + 1]);
+    const wp = steer(pos.x, pos.z, P[pi], P[pi + 1]);
+    const sx = wp.x - pos.x, sz = wp.z - pos.z, sl = Math.sqrt(sx * sx + sz * sz);
+    if (sl > 1e-4) {
+      const k = Math.min(0.0125, sl) / sl, x = pos.x + sx * k, z = pos.z + sz * k;
+      if (wp.mode === 'escape' || g.passable(x, z)) { pos.x = x; pos.z = z; }
+    }
+    return 1;
+  };
+  for (let i = 0; i < 60000; i++) { if (!frame()) respawn(); modes.add(out.mode); }   // warm-up
+  for (const m of ['direct', 'path', 'approach']) assert.ok(modes.has(m), `exercised '${m}' (saw ${[...modes]})`);
+
+  const navBytes = async (fn, n) => {
+    const ses = new Session(); ses.connect();
+    await ses.post('HeapProfiler.startSampling', { samplingInterval: 64, includeObjectsCollectedByMinorGC: true, includeObjectsCollectedByMajorGC: true });
+    for (let i = 0; i < n; i++) fn();
+    const { profile } = await ses.post('HeapProfiler.stopSampling');
+    ses.disconnect();
+    let bytes = 0;
+    const walk = (node) => { if (node.callFrame.url.endsWith('/navgrid.js')) bytes += node.selfSize; node.children.forEach(walk); };
+    walk(profile.head);
+    return bytes / n;
+  };
+  // The probe sees nav allocations: pickSpawn returns a fresh {x, z} each call.
+  const caught = await navBytes(() => g.pickSpawn(P[0], P[1], 1, 0, 6), 300);
+  assert.ok(caught > 8, `probe must catch nav allocations (pickSpawn: ${caught.toFixed(1)} B/call)`);
+  const perFrame = await navBytes(frame, 100000);   // no respawns (pickSpawn is a spawn event, not per frame)
+  assert.ok(perFrame < 0.5, `nav allocates ${perFrame.toFixed(2)} B/frame`);
+});

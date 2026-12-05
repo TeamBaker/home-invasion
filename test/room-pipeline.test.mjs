@@ -90,13 +90,15 @@ for (const [name, opts] of [
   });
 }
 
-test('sealing the gap -> no route (BLOCKED)', () => {
+test('sealing the gap -> no route: APPROACH the closest reachable spot (no beeline into the wall)', () => {
   const descs = scene();
   descs.push(vertPlane('wall', 1.0, 0, 2.0, 0));
   const nav = build(descs).nav;
   nav.setTarget(-1.5, -0.8);
   assert.equal(nav.pathLength(-1.5, 1.5), Infinity);
-  assert.equal(nav.steer(-1.5, 1.5, -1.5, -0.8).mode, 'blocked');
+  const wp = nav.steer(-1.5, 1.5, -1.5, -0.8);
+  assert.equal(wp.mode, 'approach');
+  assert.ok(nav.lineFree(-1.5, 1.5, wp.x, wp.z), 'waypoint is walkable in a straight line');
 });
 
 test('plane removal and change are picked up frame-to-frame', () => {
