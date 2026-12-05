@@ -133,8 +133,12 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
     // they equal the old baked constants exactly).
     uniform float uConeCos;
     uniform float uHalfAngle;
+    uniform float uInnerConeCos;
+    uniform float uInnerHalfAngle;
     #define CONE_COS uConeCos
     #define HALF_ANGLE uHalfAngle
+    #define INNER_CONE_COS uInnerConeCos
+    #define INNER_HALF_ANGLE uInnerHalfAngle
     const float BIAS_CONST = ${f(cfg.biasConst)};
     const float BIAS_SLOPE = ${(cfg.biasSlopeTexels * texelScale(cfg)).toExponential(6)};
     const float MAX_SLOPE = ${f(cfg.maxSlope)};
@@ -208,6 +212,23 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       // The product filters to ~0 there, so the fade ends exactly at the edge.
       // R = veil opacity (diagnostic only — already applied to A and G).
       float unveiled = 1.0 - veil;
+      // INNER LIGHT: additional contribution from inner cone
+      float innerConeDot = dot(-L, uLightDir);
+      float innerVeil = 1.0 - step(INNER_CONE_COS, innerConeDot);
+      if (uFade > 0.0) {
+        float innerInnerCos = cos(INNER_HALF_ANGLE * (1.0 - 0.75 * uFade));
+        innerVeil = 1.0 - smoothstep(INNER_CONE_COS, innerInnerCos, innerConeDot);
+      }
+      float innerVisibility = falloffFactor;
+      float innerShape = 1.0;
+      
+      if (innerVisibility > 0.0 && innerVeil < 1.0 && innerConeDot >= INNER_CONE_COS) {
+        float innerUnveiled = 1.0 - innerVeil;
+        // Add inner light contribution (hotspot)
+        overShape += innerShape * clamp(1.0 - d / uOverReach, 0.0, 1.0) * step(0.0001, uOverReach) * innerUnveiled;
+        visibility += innerVisibility * innerUnveiled;
+      }
+      
       gl_FragColor = vec4(veil, overShape * unveiled, uClass, visibility * unveiled);
     }`;
   return { vertexShader, fragmentShader };
