@@ -273,6 +273,15 @@ class HorrorAudio {
     }
   }
 
+  // MONSTER OFF: drop back to the idle bed (no heartbeat / growl scheduling, tension 0).
+  quiet() {
+    if (!this.started) return;
+    this.tension = 0;
+    const now = this.ctx.currentTime;
+    this.droneFilter.frequency.setTargetAtTime(160, now, 0.3);
+    this.droneGain.gain.setTargetAtTime(0.22, now, 0.3);
+  }
+
   thump(dest, when, f0, f1, dur, vol) {
     const ctx = this.ctx;
     const o = ctx.createOscillator(); o.type = 'sine';
@@ -582,7 +591,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 15);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 16);
       updateSettingsPanel();
       return;
     }
@@ -606,7 +615,7 @@ addEventListener('keydown', (e) => {
         localStorage.setItem('mrh-flash-fade', String(flashFade));
         updateSettingsPanel();
       } else if (settingsCursor === 7) {
-        beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + (e.code === 'ArrowRight' ? 5 : -5)));
+        beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + (e.code === 'ArrowRight' ? 1 : -1)));
         localStorage.setItem('mrh-beam-glow', String(beamGlowLevel));
         updateBeamGlow();
         updateSettingsPanel();
@@ -655,6 +664,7 @@ addEventListener('keydown', (e) => {
         blurDynOnly = !blurDynOnly;
         localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
       } else if (settingsCursor === 11) saveScan();
+      else if (settingsCursor === 16) toggleMonster();
       updateSettingsPanel();
       return;
     }
@@ -675,6 +685,8 @@ let pendingSnap = 0; // desktop only (keyboard is edge-triggered already)
 
 // Flashlight mode variables
 let flashlightMode = false;
+const _storedMonster = localStorage.getItem('mrh-monster');
+let monsterOn = _storedMonster === null ? true : _storedMonster === '1';   // MONSTER setting: OFF = no creature (render, AI, audio)
 let flashlightModel = null;
 let stencilWriter = null;    // writes stencil mask where light reaches
 let beamGlow = null;         // visible glow effect
@@ -829,6 +841,7 @@ function readInput() {
             blurDynOnly = !blurDynOnly;
             localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
           } else if (settingsCursor === 11) saveScan();
+          else if (settingsCursor === 16) toggleMonster();
           updateSettingsPanel();
         }
         settingsTriggerWasDown = triggerDown;
@@ -841,7 +854,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(15, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(16, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -862,7 +875,7 @@ function readInput() {
               localStorage.setItem('mrh-flash-fade', String(flashFade));
               updateSettingsPanel();
             } else if (settingsCursor === 7) {
-              beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + (stickX > 0 ? 5 : -5)));
+              beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + (stickX > 0 ? 1 : -1)));
               localStorage.setItem('mrh-beam-glow', String(beamGlowLevel));
               updateBeamGlow();
               updateSettingsPanel();
@@ -1183,14 +1196,15 @@ function loop(time, frame) {
     updateHead();
 
     updateFlashlightPosition();
-    if (needSpawn && (room.source !== 'xr' || room.nav.ok || xrTime > 1.5)) {
+    if (monsterOn && needSpawn && (room.source !== 'xr' || room.nav.ok || xrTime > 1.5)) {
       needSpawn = false;
       spawnMonster(CFG.spawnDistance);
       hud.show('IT KNOWS', 'you are here', room.summary(), { panel: false, duration: 3 });
     }
-    updateMonster(dt);
+    if (monsterOn) updateMonster(dt);
   } else if (state === 'scare') {
-    updateScare(dt);
+    if (monsterOn) updateScare(dt);
+    else { state = 'playing'; stateTime = 0; needSpawn = true; bloodMat.opacity = 0; monster.root.visible = false; }   // switched OFF mid-scare
   } else if (state === 'over') {
     bloodMat.opacity += (0.45 - bloodMat.opacity) * (1 - Math.exp(-2 * dt));
     audio.setTension(0, dt);
@@ -1339,7 +1353,7 @@ function createFlashlight() {
     fragmentShader,
     uniforms: visUniforms(1),   // dynamic mesh class
     colorWrite: false,
-    depthWrite: false,
+    depthWrite: true,            // vis pass resolves the nearest surface (spotGroup is never drawn in the eye pass)
     depthTest: true,
     side: THREE.DoubleSide,
     polygonOffset: true,                     // win the depth tie with the surface it shadows
@@ -1361,7 +1375,7 @@ function createFlashlight() {
     fragmentShader: thruShaders.fragmentShader,
     uniforms: visUniforms(1),                // shared values — one per-frame update serves all
     colorWrite: false,
-    depthWrite: false,
+    depthWrite: true,
     depthTest: true,
     side: THREE.DoubleSide,
     polygonOffset: true,
@@ -1381,7 +1395,7 @@ function createFlashlight() {
     fragmentShader,
     uniforms: visUniforms(0),
     colorWrite: false,
-    depthWrite: false,
+    depthWrite: true,
     depthTest: true,
     side: THREE.DoubleSide,
     polygonOffset: true,
@@ -1404,18 +1418,19 @@ function createFlashlight() {
   });
   const res = FLASH.shadowRes;
   // Visibility render target for per-pixel flashlight visibility
-  // No depth attachment: every receiver material has depthWrite:false, so a cleared
-  // depth buffer here only ever passes the test — it was 2×4 MB of clears/stores
-  // per frame for an identical result.
+  // WITH a depth buffer: the vis field must be resolved nearest-surface-first (like the
+  // eye render), otherwise the draw order of the receivers (not what is in front)
+  // decided whose light a pixel got, and a creature / furniture in front of a lit wall
+  // took the WALL's light (its falloff / fade / FLASH OVER) instead of its own.
   visRT = new THREE.WebGLRenderTarget(1024, 1024, {
-    depthBuffer: false,
+    depthBuffer: true,
     stencilBuffer: false,
     generateMipmaps: false,
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
   });
   visRT2 = new THREE.WebGLRenderTarget(1024, 1024, {
-    depthBuffer: false,
+    depthBuffer: true,
     stencilBuffer: false,
     generateMipmaps: false,
     minFilter: THREE.LinearFilter,
@@ -1879,6 +1894,7 @@ function updateBeamGlow() {
 
 function toggleFlashlightMode() {
   flashlightMode = !flashlightMode;
+  localStorage.setItem('mrh-flashlight-mode', flashlightMode ? '1' : '0');
 
   if (flashlightMode) {
     if (!flashlightModel) createFlashlight();
@@ -1899,6 +1915,20 @@ function toggleFlashlightMode() {
     if (flashlightOver) flashlightOver.visible = false;
   }
 
+}
+
+function toggleMonster() {
+  monsterOn = !monsterOn;
+  localStorage.setItem('mrh-monster', monsterOn ? '1' : '0');
+  if (monsterOn) {
+    needSpawn = true;            // returns through the normal spawn path (fresh spot, spawn distance)
+  } else {
+    monster.root.visible = false;
+    bloodMat.opacity = 0;
+    lurchTime = 0;
+    stuckTime = 0;
+    audio.quiet();
+  }
 }
 
 function updateFlashlightPosition() {
@@ -1929,7 +1959,6 @@ function updateFlashlightPosition() {
 // same geometry once more stencil-only in the eye pass (fragment shader is ~20 ALU ops
 // and one texture tap). No CPU raycasts at all.
 const _noRaycast = () => {};
-const _lightFrustum = new THREE.Frustum();
 function _worldVisible(o) {
   for (; o; o = o.parent) if (!o.visible) return false;
   return true;
@@ -2000,8 +2029,10 @@ function _syncProxy(src) {
   const recvOnly = flashThruFurniture && src.userData.__furn === true;
   p.recv.material = recvOnly ? receiverMatThru : (src.userData.__furn === true ? receiverMat : receiverMatStruct);
   p.cast.visible = _worldVisible(src) && !recvOnly;   // casters: three culls them to the light frustum
-  // Receivers outside the beam can never light up — skip their draw call entirely.
-  p.recv.visible = _worldVisible(src) && _lightFrustum.intersectsObject(p.recv);
+  // Receivers outside the beam are NOT skipped: an unlit surface in front of a lit one
+  // must still win the vis depth test (and write zero light) or the lit surface behind
+  // leaks through it. three culls them against each eye's own frustum.
+  p.recv.visible = _worldVisible(src);
 }
 
 // The room's depth occluders cover walls + furniture but not the floor (plane fallback:
@@ -2063,7 +2094,6 @@ function renderFlashlightShadow(r) {
   // INNER LIGHT DIAMETER: inner lit cone (clamped to never exceed outer light)
   const innerLc = _innerLightConeChange(Math.min(lightDiameter, innerLightDiameter));
   if (innerLc) { u.uInnerConeCos.value = innerLc.cos; u.uInnerHalfAngle.value = innerLc.half; }
-  _lightFrustum.setFromProjectionMatrix(u.uLightVP.value);
 
   // 2. Mirror the light targets (room occluders + floor + monster) — matrices are fresh here.
   proxyStamp++;
@@ -2071,7 +2101,7 @@ function renderFlashlightShadow(r) {
   // inside _syncProxy — it takes no part in the flashlight).
   if (room.occluderGroup) room.occluderGroup.traverse(_syncProxy);
   _syncFloorProxies();
-  if (monster.root) monster.root.traverse(_syncProxy);
+  if (monsterOn && monster.root) monster.root.traverse(_syncProxy);   // MONSTER OFF: no proxies, no per-frame traverse
   for (const [src, p] of lightProxies) {
     if (p.stamp === proxyStamp) continue;
     spotGroup.remove(p.recv);
@@ -2131,11 +2161,11 @@ function renderFlashlightShadow(r) {
     }
     spotGroup.visible = true;
     r.setRenderTarget(visRT);
-    r.clear(true, false, false);
+    r.clear(true, true, false);
     r.render(spotGroup, camL);
     if (camR && visRT2) {
       r.setRenderTarget(visRT2);
-      r.clear(true, false, false);
+      r.clear(true, true, false);
       r.render(spotGroup, camR);
     }
     spotGroup.visible = false;
@@ -2196,7 +2226,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 990;
+  settingsCanvas.height = 1048;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2206,7 +2236,7 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 990 / 758), mat);   // same metres-per-pixel as before
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1048 / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
@@ -2218,7 +2248,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 990;
+  const W = 512, H = 1048;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2246,7 +2276,8 @@ function updateSettingsPanel() {
     { text: 'BEAM DIAMETER: ' + beamDiameter + '%', y: 756 },
     { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 },
     { text: 'INNER BEAM DIAMETER: ' + innerBeamDiameter + '%', y: 872 },
-    { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 }
+    { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 },
+    { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
@@ -2409,3 +2440,7 @@ if (__dbgParams.has('dbg')) {
   };
   dPanel.visible = true;
 }
+
+// Boot: restore FLASHLIGHT MODE (persisted). Runs at the very end of module evaluation so
+// every binding exists and the first rendered frame already has the light on.
+if (localStorage.getItem('mrh-flashlight-mode') === '1') toggleFlashlightMode();
