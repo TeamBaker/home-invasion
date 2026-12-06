@@ -164,12 +164,19 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
     uniform float uOverReach;
     uniform float uClass;
     uniform float uFade;
+    // Nearest-surface rule: the vis target has a depth buffer, so a receiver that is NOT
+    // lit must still write (zero light + its depth) instead of discarding, otherwise the
+    // lit wall BEHIND a creature / furniture leaks its light onto it. All the per-pixel
+    // rejects below use this; only the uniform 0% LIGHT DIAMETER early-out still discards.
+    #define REJECT { gl_FragColor = vec4(1.0, 0.0, uClass, 0.0); return; }
     float linZ(float z) {
       float ndc = z * 2.0 - 1.0;
       return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
     }
     void main() {
       if (HALF_ANGLE <= 0.0) discard;   // LIGHT DIAMETER 0%: no lit area (also keeps smoothstep edges ordered)
+      // Derivatives taken before any per-pixel early-out (uniform control flow).
+      vec3 dN = cross(dFdx(vWorld), dFdy(vWorld));
       vec3 toL = uLightPos - vWorld;
       float d = length(toL);
       vec3 L = toL / d;
@@ -195,21 +202,21 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       float visibility = falloffFactor;
       float shape = 1.0;
 
-      if (visibility <= 0.0 || veil >= 1.0 || d > RANGE || coneDot < CONE_COS) discard;
+      if (visibility <= 0.0 || veil >= 1.0 || d > RANGE || coneDot < CONE_COS) REJECT;
       
       // Flat geometric normal from screen derivatives (no normal attribute needed),
       // oriented toward the viewer: we can only see the lit side if the light is on our side.
-      vec3 N = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+      vec3 N = normalize(dN);
       if (dot(N, cameraPosition - vWorld) < 0.0) N = -N;
       float ndl = dot(N, L);
       #ifndef THRU
-      if (ndl <= 0.0) discard;
+      if (ndl <= 0.0) REJECT;
       #endif
       vec4 lc = uLightVP * vec4(vWorld, 1.0);
       vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
       float occ = linZ(texture2D(uShadow, uv).r);
       float tanT = min(sqrt(max(1.0 - ndl * ndl, 0.0)) / ndl, MAX_SLOPE);
-      if (lc.w - occ > BIAS_CONST + BIAS_SLOPE * lc.w * tanT) discard;
+      if (lc.w - occ > BIAS_CONST + BIAS_SLOPE * lc.w * tanT) REJECT;
       
       // G = over-bright amount: the beam's FULL shape (same dimensions as the main
       // light; the FLASH FADE veil is NOT baked in — it is laid over the white
