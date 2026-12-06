@@ -1340,6 +1340,8 @@ function createFlashlight() {
     uLightPos: { value: new THREE.Vector3() },
     uLightDir: { value: new THREE.Vector3(0, 0, -1) },
     uLightVP: { value: new THREE.Matrix4() },
+    uLightRight: { value: new THREE.Vector3(1, 0, 0) },   // light basis for the soft-shadow receiver-plane depth
+    uLightUp: { value: new THREE.Vector3(0, 1, 0) },
     uShadow: { value: null },
     uDist: { value: 20 * 0.3048 },
     uOverReach: { value: (flashOver / 100) * flashFalloffFt * 0.3048 },
@@ -1935,10 +1937,13 @@ function toggleFlashlightMode() {
   } else {
     if (flashlightModel) flashlightModel.visible = false;
     if (spotGroup) spotGroup.visible = false;
-    if (darknessOverlay) darknessOverlay.visible = true;   // static darkness back when the light is off
+    // FLASHLIGHT MODE OFF = the room is 100% lit, whatever ROOM BRIGHTNESS says (the slider's
+    // stored value is never touched; ON restores it, see applyDarknessLevels).
+    if (darknessOverlay) darknessOverlay.visible = false;
     if (coneDarkness) coneDarkness.visible = false;
     if (flashlightOver) flashlightOver.visible = false;
   }
+  applyDarknessLevels();   // overlay opacity follows the mode: slider value ON, 0 (100% lit) OFF
 
 }
 
@@ -2108,6 +2113,8 @@ function renderFlashlightShadow(r) {
   u.uLightPos.value.copy(lightCam.position);
   u.uLightDir.value.set(0, 0, -1).applyQuaternion(lightCam.quaternion);
   u.uLightVP.value.multiplyMatrices(lightCam.projectionMatrix, lightCam.matrixWorldInverse);
+  u.uLightRight.value.setFromMatrixColumn(lightCam.matrixWorld, 0);   // in place, no allocation
+  u.uLightUp.value.setFromMatrixColumn(lightCam.matrixWorld, 1);
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
@@ -2241,7 +2248,9 @@ function renderFlashlightShadow(r) {
 // and MASK REMOVAL (how much of the darkness the light spot erases).
 function applyDarknessLevels() {
   const base = 1.0 - (roomBrightness / 100);
-  if (darknessOverlay) darknessOverlay.material.opacity = base;
+  // Static darkness exists only with the flashlight ON (coneDarkness replaces it then);
+  // OFF = 100% brightness regardless of the slider.
+  if (darknessOverlay) darknessOverlay.material.opacity = flashlightMode ? base : 0;
   if (coneDarkness && coneDarkness.material.uniforms) {
     coneDarkness.material.uniforms.uRoomBrightness.value = roomBrightness;
     coneDarkness.material.uniforms.uMaskStrength.value = maskStrength;
