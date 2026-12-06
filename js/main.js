@@ -14,7 +14,7 @@
 
 import * as THREE from 'three';
 import { RoomSense } from '#room';
-import { FLASH, shadowFov, receiverShaders, scaledCone } from '#flashlight';
+import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
@@ -394,7 +394,7 @@ class Monster {
     this.root = new THREE.Group();
     this.body = new THREE.Group();
     this.root.add(this.body);
-    this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit 0.18 m clearance
+    this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit his slim nav body (0.12 m radius)
 
     const hipY = 1.24;
     this.hips = new THREE.Group();
@@ -582,7 +582,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 13);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 15);
       updateSettingsPanel();
       return;
     }
@@ -629,6 +629,15 @@ addEventListener('keydown', (e) => {
       } else if (settingsCursor === 13) {
         lightDiameter = Math.max(0, Math.min(100, lightDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
         localStorage.setItem('mrh-light-diam', String(lightDiameter));
+        updateSettingsPanel();
+      } else if (settingsCursor === 14) {
+        innerBeamDiameter = Math.max(0, Math.min(100, innerBeamDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
+        localStorage.setItem('mrh-inner-beam-diam', String(innerBeamDiameter));
+        updateBeamGlow();
+        updateSettingsPanel();
+      } else if (settingsCursor === 15) {
+        innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
+        localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
         updateSettingsPanel();
       }
       return;
@@ -694,6 +703,10 @@ const _storedBeamDiam = localStorage.getItem('mrh-beam-diam');
 let beamDiameter = _storedBeamDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedBeamDiam) || 0)));  // visible beam cone width (% of stock cone diameter)
 const _storedLightDiam = localStorage.getItem('mrh-light-diam');
 let lightDiameter = _storedLightDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedLightDiam) || 0)));  // lit-area cone width (% of stock cone diameter)
+const _storedInnerBeamDiam = localStorage.getItem('mrh-inner-beam-diam');
+let innerBeamDiameter = _storedInnerBeamDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerBeamDiam) || 0)));  // inner visible beam cone width (% of outer beam diameter)
+const _storedInnerLightDiam = localStorage.getItem('mrh-inner-light-diam');
+let innerLightDiameter = _storedInnerLightDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerLightDiam) || 0)));  // inner lit-area cone width (% of outer light diameter)
 let spotGroup = null;        // light receivers: stencil-only redraw of the room/monster, lit per pixel
 let coneDarkness = null;     // second darkness pass drawn ONLY inside the light spot
 let flashlightOver = null;   // over-bright additive pass inside the light spot
@@ -828,7 +841,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(13, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(15, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -872,6 +885,15 @@ function readInput() {
             } else if (settingsCursor === 13) {
               lightDiameter = Math.max(0, Math.min(100, lightDiameter + (stickX > 0 ? 5 : -5)));
               localStorage.setItem('mrh-light-diam', String(lightDiameter));
+              updateSettingsPanel();
+            } else if (settingsCursor === 14) {
+              innerBeamDiameter = Math.max(0, Math.min(100, innerBeamDiameter + (stickX > 0 ? 5 : -5)));
+              localStorage.setItem('mrh-inner-beam-diam', String(innerBeamDiameter));
+              updateBeamGlow();
+              updateSettingsPanel();
+            } else if (settingsCursor === 15) {
+              innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + (stickX > 0 ? 5 : -5)));
+              localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
               updateSettingsPanel();
             }
             settingsStickWasZero = false;
@@ -1043,7 +1065,9 @@ function updateMonster(dt) {
   const dist = Math.hypot(dx, dz);
 
   // Caught — but not through a wall.
-  if (dist < CFG.catchDistance && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true)) { triggerGameOver(); return; }
+  // Your own cell is not tested: standing against a table / bed edge you are often inside a
+  // scanned cell, and that made you uncatchable — he ground against it at arm's length.
+  if (dist < CFG.catchDistance && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell)) { triggerGameOver(); return; }
 
   // Is the player looking roughly toward it? (We only relocate it when unseen.)
   _v.set(monster.root.position.x - headPos.x, 0, monster.root.position.z - headPos.z).normalize();
@@ -1071,7 +1095,7 @@ function updateMonster(dt) {
     sx /= sl; sz /= sl;
     const step = Math.min(speed * dt, wp.mode === 'direct' ? dist : sl + speed * dt);
     // Final lunge: within arm's reach with a clear line, ignore the body-radius margin.
-    const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true);
+    const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell);
     const [nx, nz] = wp.mode === 'escape' ? [_mL.x + sx * step, _mL.z + sz * step]
       : nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge);
     moved = Math.hypot(nx - _mL.x, nz - _mL.z);
@@ -1081,7 +1105,9 @@ function updateMonster(dt) {
 
   // Progress check: if the walking distance to you isn't shrinking, it's stuck.
   const expected = speed * dt;
-  stuckTime = (nav.targetIsPlayer && (wp.mode === 'blocked' || moved < expected * 0.25)) ? stuckTime + dt : Math.max(0, stuckTime - dt * 2);
+  // 'approach' = you are somewhere he cannot path to; he waits at the closest reachable spot and,
+  // once out of view for stuckRespawn, reappears on your side (only ever into mapped floor).
+  stuckTime = (nav.targetMapped && (wp.mode === 'blocked' || moved < expected * 0.25)) ? stuckTime + dt : Math.max(0, stuckTime - dt * 2);
 
   // Stand on the detected floor and turn to face the direction of travel (in world space).
   _mL.y = room.floorAt(_mL.x, _mL.z);
@@ -1089,7 +1115,7 @@ function updateMonster(dt) {
   const yaw = Math.atan2(faceX, faceZ) + roomYaw();
   monster.root.rotation.y = lerpAngle(monster.root.rotation.y, yaw, 1 - Math.exp(-6 * dt));
   monster.animate(dt, Math.max(moved / Math.max(dt, 1e-4), 0.15), dist);
-  if (room.debug) room.drawPath(nav.path);
+  if (room.debug) room.drawPath(nav.path, nav.pathN);
 
   const tension = clamp(1 - (dist - 0.8) / 7, 0, 1);
   audio.setTension(tension, dt);
@@ -1303,6 +1329,9 @@ function createFlashlight() {
     // LIGHT DIAMETER: lit cone (refreshed per frame from scaledCone)
     uConeCos: { value: scaledCone(lightDiameter).cos },
     uHalfAngle: { value: scaledCone(lightDiameter).half },
+    // INNER LIGHT DIAMETER: inner lit cone
+    uInnerConeCos: { value: scaledCone(Math.min(lightDiameter, innerLightDiameter)).cos },
+    uInnerHalfAngle: { value: scaledCone(Math.min(lightDiameter, innerLightDiameter)).half },
   };
   const visUniforms = (cls) => Object.assign({}, sharedU, { uClass: { value: cls } });
   receiverMat = new THREE.ShaderMaterial({
@@ -1694,6 +1723,9 @@ function updateBeamGlow() {
           // BEAM DIAMETER: visible cone width (set in updateBeamGlow)
           uBeamTan: { value: scaledCone(100).tan },
           uBeamK: { value: scaledCone(100).k },
+          // INNER BEAM DIAMETER: inner visible cone width
+          uInnerBeamTan: { value: scaledCone(50).tan },
+          uInnerBeamK: { value: scaledCone(50).k },
         }),
         vertexShader: `
           varying vec3 vWorld;
@@ -1710,6 +1742,8 @@ function updateBeamGlow() {
           uniform float uOpacity;
           uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
           uniform float uBeamK;     // 1 + uBeamTan²
+          uniform float uInnerBeamTan;   // tan(half-angle) of the INNER visible cone (INNER BEAM DIAMETER; 0 = no core)
+          uniform float uInnerBeamK;     // 1 + uInnerBeamTan²
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
           const float NEAR = ${FLASH.near};
@@ -1719,9 +1753,53 @@ function updateBeamGlow() {
           #define TAN_HALF uBeamTan
           const float DENSITY = 3.0;                     // full-length chord → 95% of uOpacity
           const vec3 BEAM_COLOR = vec3(1.0, 0.96, 0.86); // warm light-coloured haze
+          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3× the outer haze)
+          const float BIG = 1e6;
           float linZ(float z) {
             float ndc = z * 2.0 - 1.0;
             return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
+          }
+          // Lit chord of the sight ray (origin offset b = eye − light, direction rd)
+          // through the cone of K = 1 + tan²(half-angle): lateral surface ∩ axial
+          // slab [s0, s1] ∩ lit part (w ≤ wMax). Returns ≤ 0 when the ray misses.
+          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax) {
+            // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
+            // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
+            float A = 1.0 - K * da * da;
+            float B = dot(b, rd) - K * wb * da;
+            float C = dot(b, b) - K * wb * wb;
+            float enter, leave;
+            if (abs(A) < 1e-6) {
+              // ray parallel to a cone generator: f is linear, 2B t + C ≤ 0
+              if (abs(B) < 1e-9) { if (C > 0.0) return -1.0; enter = -BIG; leave = BIG; }
+              else if (B > 0.0)  { enter = -BIG; leave = -C / (2.0 * B); }
+              else               { enter = -C / (2.0 * B); leave = BIG; }
+            } else {
+              float disc = B * B - A * C;
+              if (disc < 0.0) {
+                if (A > 0.0) return -1.0;      // misses the cone entirely
+                enter = -BIG; leave = BIG;     // A < 0: inside the double cone all along
+              } else {
+                float sq = sqrt(disc);
+                float r0 = (-B - sq) / A, r1 = (-B + sq) / A;
+                float lo = min(r0, r1), hi = max(r0, r1);
+                if (A > 0.0) { enter = lo; leave = hi; }   // shallow ray: crosses the side twice
+                // steep ray (incl. parallel to the axis): f ≤ 0 outside [lo, hi];
+                // the w ≥ 0 nappe is the far end of the ray when it runs down the axis
+                else if (da > 0.0) { enter = hi; leave = BIG; }
+                else               { enter = -BIG; leave = lo; }
+              }
+            }
+            // (the slab's w ≥ 0 bound also rejects the mirror nappe)
+            float E = max(enter, s0);
+            float X = min(leave, s1);
+            // clip the chord to the LIT part: w(t) ≤ wMax
+            float litStart = E, litEnd = X;
+            if (abs(da) >= 1e-6) {
+              float tLit = (wMax - wb) / da;
+              if (da > 0.0) litEnd = min(X, tLit); else litStart = max(E, tLit);
+            }
+            return litEnd - litStart;
           }
           void main() {
             // (no distance discard here: the beam's far end is the exact axial
@@ -1746,11 +1824,11 @@ function updateBeamGlow() {
             float da = dot(rd, uLightDir);
             float wb = dot(b, uLightDir);
             float wMax = occ + BIAS_CONST + BIAS_SLOPE * occ * tanT;
-            const float BIG = 1e6;
             // axial slab: w(t) = wb + t·da within [0, uDist], and t ≥ 0 (ahead of the eye)
             float s0, s1;
             if (abs(da) < 1e-6) {
               if (wb < 0.0 || wb > uDist) discard;
+              if (wb > wMax) discard;          // ray runs across the axis beyond the blocker
               s0 = 0.0; s1 = BIG;
             } else {
               float tw0 = -wb / da;
@@ -1758,51 +1836,19 @@ function updateBeamGlow() {
               s0 = max(min(tw0, tw1), 0.0);
               s1 = max(tw0, tw1);
             }
-            // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
-            // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
-            float K = uBeamK;   // = 1.0 + TAN_HALF * TAN_HALF
-            float A = 1.0 - K * da * da;
-            float B = dot(b, rd) - K * wb * da;
-            float C = dot(b, b) - K * wb * wb;
-            float enter, leave;
-            if (abs(A) < 1e-6) {
-              // ray parallel to a cone generator: f is linear, 2B t + C ≤ 0
-              if (abs(B) < 1e-9) { if (C > 0.0) discard; enter = -BIG; leave = BIG; }
-              else if (B > 0.0)  { enter = -BIG; leave = -C / (2.0 * B); }
-              else               { enter = -C / (2.0 * B); leave = BIG; }
-            } else {
-              float disc = B * B - A * C;
-              if (disc < 0.0) {
-                if (A > 0.0) discard;          // misses the cone entirely
-                enter = -BIG; leave = BIG;     // A < 0: inside the double cone all along
-              } else {
-                float sq = sqrt(disc);
-                float r0 = (-B - sq) / A, r1 = (-B + sq) / A;
-                float lo = min(r0, r1), hi = max(r0, r1);
-                if (A > 0.0) { enter = lo; leave = hi; }   // shallow ray: crosses the side twice
-                // steep ray (incl. parallel to the axis): f ≤ 0 outside [lo, hi];
-                // the w ≥ 0 nappe is the far end of the ray when it runs down the axis
-                else if (da > 0.0) { enter = hi; leave = BIG; }
-                else               { enter = -BIG; leave = lo; }
-              }
-            }
-            // (the slab's w ≥ 0 bound also rejects the mirror nappe)
-            float E = max(enter, s0);
-            float X = min(leave, s1);
-            // clip the chord to the LIT part: w(t) ≤ wMax
-            float litStart = E, litEnd = X;
-            if (abs(da) < 1e-6) { if (wb > wMax) discard; }
-            else {
-              float tLit = (wMax - wb) / da;
-              if (da > 0.0) litEnd = min(X, tLit); else litStart = max(E, tLit);
-            }
-            float chordLit = litEnd - litStart;
+            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax);
             if (chordLit <= 0.0) discard;
+            // INNER BEAM DIAMETER: the inner cone shares the axis, slab and lit clip,
+            // and lies inside the outer cone, so its chord is a sub-segment of the
+            // outer one — same occlusion, and it shrinks smoothly to 0 at the core's
+            // silhouette (no hard band). It is denser haze, so the core reads brighter.
+            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax), 0.0) : 0.0;
             // Beer–Lambert: opacity = 1 − exp(−density · chord). Density is scaled
             // to the beam length so a full-length chord (looking down the axis)
             // reads as a dense, near-solid core; a grazing slice near the
-            // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength.
-            float alpha = uOpacity * (1.0 - exp(-DENSITY * chordLit / uDist));
+            // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength
+            // of the whole beam (outer haze + inner core).
+            float alpha = uOpacity * (1.0 - exp(-DENSITY * (chordLit + INNER_DENSITY * chordInner) / uDist));
             gl_FragColor = vec4(BEAM_COLOR, alpha);
           }`,
       })
@@ -1822,6 +1868,10 @@ function updateBeamGlow() {
     if (bs > 0) beamGlow.scale.set(bs, bs, 1);
     beamGlow.material.uniforms.uBeamTan.value = bc.tan;
     beamGlow.material.uniforms.uBeamK.value = bc.k;
+    // INNER BEAM DIAMETER: inner visible cone width
+    const innerBc = scaledCone(Math.min(beamDiameter, innerBeamDiameter));
+    beamGlow.material.uniforms.uInnerBeamTan.value = innerBc.tan;
+    beamGlow.material.uniforms.uInnerBeamK.value = innerBc.k;
     beamGlow.visible = flashBeam && flashlightMode && beamDiameter > 0;
     beamGlow.material.uniforms.uOpacity.value = (beamGlowLevel / 100) * 0.9;   // BEAM GLOW setting (must read over bright passthrough)
   }
@@ -1989,6 +2039,8 @@ function _syncFloorProxies() {
   }
 }
 
+const _lightConeChange = coneOnChange();        // LIGHT DIAMETER cone, recomputed only when the slider moves
+const _innerLightConeChange = coneOnChange();   // INNER LIGHT DIAMETER cone, likewise
 function renderFlashlightShadow(r) {
   if (!shadowRT || !flashlightModel) return;
 
@@ -2003,9 +2055,14 @@ function renderFlashlightShadow(r) {
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
-  const lc = scaledCone(lightDiameter);   // LIGHT DIAMETER: lit cone, fade veil + FLASH OVER ride its edge
-  u.uConeCos.value = lc.cos;
-  u.uHalfAngle.value = lc.half;
+  // Cone uniforms are refreshed only when a slider changed (coneOnChange → null
+  // otherwise): no per-frame allocation — a scaledCone() per frame was steady
+  // garbage, i.e. periodic GC stutter.
+  const lc = _lightConeChange(lightDiameter);   // LIGHT DIAMETER: lit cone, fade veil + FLASH OVER ride its edge
+  if (lc) { u.uConeCos.value = lc.cos; u.uHalfAngle.value = lc.half; }
+  // INNER LIGHT DIAMETER: inner lit cone (clamped to never exceed outer light)
+  const innerLc = _innerLightConeChange(Math.min(lightDiameter, innerLightDiameter));
+  if (innerLc) { u.uInnerConeCos.value = innerLc.cos; u.uInnerHalfAngle.value = innerLc.half; }
   _lightFrustum.setFromProjectionMatrix(u.uLightVP.value);
 
   // 2. Mirror the light targets (room occluders + floor + monster) — matrices are fresh here.
@@ -2139,7 +2196,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 874;
+  settingsCanvas.height = 990;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2149,7 +2206,7 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 874 / 758), mat);   // same metres-per-pixel as before
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 990 / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
@@ -2161,7 +2218,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 874;
+  const W = 512, H = 990;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2187,7 +2244,9 @@ function updateSettingsPanel() {
     { text: 'BLUR DYNAMIC ONLY: ' + (blurDynOnly ? 'ON' : 'OFF'), y: 640 },
     { text: saveScanStatus || 'SAVE SCAN', y: 698, fit: true },
     { text: 'BEAM DIAMETER: ' + beamDiameter + '%', y: 756 },
-    { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 }
+    { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 },
+    { text: 'INNER BEAM DIAMETER: ' + innerBeamDiameter + '%', y: 872 },
+    { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {

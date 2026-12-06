@@ -274,9 +274,9 @@ export class RoomSense {
   _dropLightOcc(m) { this.lightOccGroup.remove(m); m.geometry.dispose(); }
 
   /** Draw the monster's current plan (room-space points). */
-  drawPath(path) {
+  drawPath(path, count = path.length) {
     const a = this.pathGeo.attributes.position;
-    const n = Math.min(path.length, 128);
+    const n = Math.min(count, 128);
     for (let i = 0; i < n; i++) a.setXYZ(i, path[i].x, this.floorAt(path[i].x, path[i].z) + 0.03, path[i].z);
     a.needsUpdate = true;
     this.pathGeo.setDrawRange(0, n);
