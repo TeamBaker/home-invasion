@@ -736,6 +736,10 @@ let blurCam = null;
 let blurMat = null;
 let blurQuad = null;
 let blurScene = null;
+// LIGHT BLUR kernel plan (texels of the 512 blur target): sigma per slider step,
+// tap spacing cap (spacing <= ~half the 6-8 texel edge ramps keeps the response smooth),
+// and the shader loop bound (24 taps each side covers sigma up to LIGHT BLUR 20 at the cap).
+const BLUR_SIGMA = 1.05, BLUR_MAX_SPACING = 3, BLUR_MAX_TAPS = 24;
 let visEyeL = null;          // dedicated camera for the visibility pass (left eye)
 let visEyeR = null;          // dedicated camera for the visibility pass (right eye)
 let casterScene = null;      // depth-pass proxies (separate scene → no recursion into main render)
@@ -1336,6 +1340,8 @@ function createFlashlight() {
     uLightPos: { value: new THREE.Vector3() },
     uLightDir: { value: new THREE.Vector3(0, 0, -1) },
     uLightVP: { value: new THREE.Matrix4() },
+    uLightRight: { value: new THREE.Vector3(1, 0, 0) },   // light basis for the soft-shadow receiver-plane depth
+    uLightUp: { value: new THREE.Vector3(0, 1, 0) },
     uShadow: { value: null },
     uDist: { value: 20 * 0.3048 },
     uOverReach: { value: (flashOver / 100) * flashFalloffFt * 0.3048 },
@@ -1447,27 +1453,48 @@ function createFlashlight() {
   blurTmpRT = new THREE.WebGLRenderTarget(512, 512, { depthBuffer: false, stencilBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   blurCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   blurMat = new THREE.ShaderMaterial({
-    uniforms: { tex: { value: null }, uOrig: { value: null }, uFinal: { value: 0 }, uDir: { value: new THREE.Vector2() } },
+    uniforms: { tex: { value: null }, uOrig: { value: null }, uFinal: { value: 0 }, uSpill: { value: 0.1 }, uTaps: { value: 1 }, uSigTaps: { value: 1 }, uDir: { value: new THREE.Vector2() } },
     vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `
       uniform sampler2D tex;
       uniform sampler2D uOrig;
       uniform float uFinal;
+      uniform float uSpill;
+      uniform float uTaps;
+      uniform float uSigTaps;
       uniform vec2 uDir;
       varying vec2 vUv;
       void main() {
-        vec4 sum = texture2D(tex, vUv) * 0.227027;
-        sum += (texture2D(tex, vUv + uDir * 1.3846) + texture2D(tex, vUv - uDir * 1.3846)) * 0.316216;
-        sum += (texture2D(tex, vUv + uDir * 3.2308) + texture2D(tex, vUv - uDir * 3.2308)) * 0.070270;
+        // Dense Gaussian: taps are spaced uDir apart (at most BLUR_MAX_SPACING texels,
+        // never more than half a sigma), so they always overlap and the edge response
+        // is a smooth ramp at ANY blur strength. (The old 5 taps sat 1.4-3.2 steps
+        // apart with a 1-texel footprint each: gaps between them = a staircase that
+        // got coarser as LIGHT BLUR went up.) uSigTaps = sigma / spacing, in taps.
+        vec4 sum = texture2D(tex, vUv);
+        float wsum = 1.0;
+        for (int i = 1; i <= 24; i++) {
+          float fi = float(i);
+          if (fi > uTaps) break;
+          float w = exp(-0.5 * fi * fi / (uSigTaps * uSigTaps));
+          sum += (texture2D(tex, vUv + uDir * fi) + texture2D(tex, vUv - uDir * fi)) * w;
+          wsum += 2.0 * w;
+        }
+        sum /= wsum;
         float cls = texture2D(tex, vUv).b;   // class channel: never blurred
         vec4 result = sum;
         if (uFinal > 0.5) {
-          // One-sided blur: darkness intrudes on the bright, never the reverse —
-          // the lit side loses its halo; the dark side keeps its hard edge.
+          // One-sided blur: darkness intrudes on the bright, light barely leaks onto the
+          // dark side. A hard min()/max() against the raw field welded the raw steep edge onto the
+          // dark side at every blur strength (the edge never softened, and the blur
+          // curve met it at a visible kink). Soft limit instead: the spill past the raw
+          // edge is capped at ~uSpill, C1-smooth, and uSpill grows with LIGHT BLUR.
           vec4 orig = texture2D(uOrig, vUv);
-          result.a = min(orig.a, result.a);
-          result.g = min(orig.g, result.g);
-          result.r = max(orig.r, result.r);   // FLASH FADE veil is darkness: it may only grow
+          float xa = max(result.a - orig.a, 0.0);
+          float xg = max(result.g - orig.g, 0.0);
+          float xr = max(orig.r - result.r, 0.0);
+          result.a -= xa * xa / (xa + uSpill);
+          result.g -= xg * xg / (xg + uSpill);
+          result.r += xr * xr / (xr + uSpill);   // FLASH FADE veil is darkness: it may only grow
         }
         gl_FragColor = vec4(result.r, result.g, cls, result.a);
       }`,
@@ -1910,10 +1937,13 @@ function toggleFlashlightMode() {
   } else {
     if (flashlightModel) flashlightModel.visible = false;
     if (spotGroup) spotGroup.visible = false;
-    if (darknessOverlay) darknessOverlay.visible = true;   // static darkness back when the light is off
+    // FLASHLIGHT MODE OFF = the room is 100% lit, whatever ROOM BRIGHTNESS says (the slider's
+    // stored value is never touched; ON restores it, see applyDarknessLevels).
+    if (darknessOverlay) darknessOverlay.visible = false;
     if (coneDarkness) coneDarkness.visible = false;
     if (flashlightOver) flashlightOver.visible = false;
   }
+  applyDarknessLevels();   // overlay opacity follows the mode: slider value ON, 0 (100% lit) OFF
 
 }
 
@@ -2083,6 +2113,8 @@ function renderFlashlightShadow(r) {
   u.uLightPos.value.copy(lightCam.position);
   u.uLightDir.value.set(0, 0, -1).applyQuaternion(lightCam.quaternion);
   u.uLightVP.value.multiplyMatrices(lightCam.projectionMatrix, lightCam.matrixWorldInverse);
+  u.uLightRight.value.setFromMatrixColumn(lightCam.matrixWorld, 0);   // in place, no allocation
+  u.uLightUp.value.setFromMatrixColumn(lightCam.matrixWorld, 1);
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
@@ -2173,7 +2205,12 @@ function renderFlashlightShadow(r) {
     _thruHidden.length = 0;
     // Gaussian blur of the vis field (LIGHT BLUR): two separable passes per eye.
     if (lightBlur > 0) {
-      const stepUv = lightBlur * 0.64 / 512;
+      const sigma = lightBlur * BLUR_SIGMA;
+      const spacing = Math.min(0.5 * sigma, BLUR_MAX_SPACING);
+      const stepUv = spacing / 512;
+      blurMat.uniforms.uTaps.value = Math.min(Math.ceil(3 * sigma / spacing), BLUR_MAX_TAPS);
+      blurMat.uniforms.uSigTaps.value = sigma / spacing;
+      blurMat.uniforms.uSpill.value = lightBlur / 40;
       blurMat.uniforms.uFinal.value = 0;
       blurMat.uniforms.uDir.value.set(stepUv, 0);
       blurMat.uniforms.tex.value = visRT.texture;
@@ -2211,7 +2248,9 @@ function renderFlashlightShadow(r) {
 // and MASK REMOVAL (how much of the darkness the light spot erases).
 function applyDarknessLevels() {
   const base = 1.0 - (roomBrightness / 100);
-  if (darknessOverlay) darknessOverlay.material.opacity = base;
+  // Static darkness exists only with the flashlight ON (coneDarkness replaces it then);
+  // OFF = 100% brightness regardless of the slider.
+  if (darknessOverlay) darknessOverlay.material.opacity = flashlightMode ? base : 0;
   if (coneDarkness && coneDarkness.material.uniforms) {
     coneDarkness.material.uniforms.uRoomBrightness.value = roomBrightness;
     coneDarkness.material.uniforms.uMaskStrength.value = maskStrength;
