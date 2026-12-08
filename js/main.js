@@ -591,7 +591,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 16);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 17);
       updateSettingsPanel();
       return;
     }
@@ -665,6 +665,7 @@ addEventListener('keydown', (e) => {
         localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
       } else if (settingsCursor === 11) saveScan();
       else if (settingsCursor === 16) toggleMonster();
+      else if (settingsCursor === 17) toggleBeamDebug();
       updateSettingsPanel();
       return;
     }
@@ -701,6 +702,8 @@ const _storedFade = localStorage.getItem('mrh-flash-fade');
 let flashFade = _storedFade === null ? 30 : Math.max(0, Math.min(100, +(_storedFade) || 0));  // edge fade strength (0-100%)
 const _storedBeam = localStorage.getItem('mrh-flash-beam');
 let flashBeam = _storedBeam === null ? false : _storedBeam === '1';  // beam glow effect on/off
+const _storedBeamDbg = localStorage.getItem('mrh-beam-debug');
+let beamDebug = _storedBeamDbg === null ? false : _storedBeamDbg === '1';  // BEAM DEBUG: paint the beam with the lit-fraction colormap instead of BEAM_COLOR (default OFF)
 const _storedThru = localStorage.getItem('mrh-flash-thru2');
 let flashThruFurniture = _storedThru === null ? false : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
 const _storedBlur = localStorage.getItem('mrh-light-blur');
@@ -848,6 +851,7 @@ function readInput() {
             localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
           } else if (settingsCursor === 11) saveScan();
           else if (settingsCursor === 16) toggleMonster();
+          else if (settingsCursor === 17) toggleBeamDebug();
           updateSettingsPanel();
         }
         settingsTriggerWasDown = triggerDown;
@@ -860,7 +864,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(16, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(17, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -1780,6 +1784,7 @@ function updateBeamGlow() {
           uInnerBeamK: { value: scaledCone(50).k },
           uFloorY: { value: 0 },
           uBeamDepth: { value: beamRT.depthTexture },
+          uBeamDebug: { value: beamDebug ? 1 : 0 },
         }),
         vertexShader: `
           varying vec3 vWorld;
@@ -1798,6 +1803,7 @@ function updateBeamGlow() {
           uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
           uniform float uBeamK;     // 1 + uBeamTan^2
           uniform float uInnerBeamTan;   // tan(half-angle) of the INNER visible cone (INNER BEAM DIAMETER; 0 = no core)
+          uniform float uBeamDebug;      // BEAM DEBUG: 1 = paint the lit-fraction colormap instead of BEAM_COLOR
           uniform float uInnerBeamK;     // 1 + uInnerBeamTan^2
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
@@ -1827,33 +1833,42 @@ function updateBeamGlow() {
             float tn = min(length(uv - vec2(0.5)) * 2.0 * TAN_SHADOW, MAX_SLOPE);
             return w > o + BIAS_CONST + BIAS_SLOPE * o * tn ? 1.0 : 0.0;
           }
-          // Lit fraction (0..1) of fog at world point P, w = its depth along the axis.
-          //   coverage C = fraction of the beam's CROSS-SECTION at depth w that is blocked:
-          //                the cone's disc around the axis (radius R in uv = the beam's
-          //                angular size seen from the light) is sampled on a Vogel spiral;
-          //                a tap counts when its blocker is nearer than w.
-          //   local   L = how blocked P's own light ray is (ring of radius PENUMBRA_UV: soft edge).
+          // Lit fractions (0..1) of fog at world point P, w = its depth along the axis, one per
+          // visible cone (outer haze, inner core), each by its OWN cross-section coverage:
+          //   coverage C = fraction of THAT cone's CROSS-SECTION at depth w that is blocked:
+          //                the cone's disc around the axis (radius R in uv = the cone's
+          //                angular size seen from the light: R = 0.5 * tan / TAN_SHADOW) is
+          //                sampled on a Vogel spiral; a tap counts when its blocker is nearer than w.
+          //   local   L = how blocked P's own light ray is (ring of radius PENUMBRA_UV: soft edge),
+          //                shared by both cones (it is a property of P, not of the cone).
           // Fog in the shadow is lit by the part of the cone that is NOT blocked, so it
           // keeps 1 - C (never 0 unless the blocker covers the whole cone); fog beside
-          // the shadow (L = 0) is untouched; L ramps over the penumbra.
-          float beamLit(vec3 P, float w) {
+          // the shadow (L = 0) is untouched; L ramps over the penumbra. A rim blocker
+          // covers part of the outer disc but none of the inner one, so only the haze dims;
+          // a centred blocker covers the (smaller) inner disc more, so the core dims most.
+          void beamLit(vec3 P, float w, out float litO, out float litI) {
             vec4 lcP = uLightVP * vec4(P, 1.0);
             vec2 uv0 = lcP.xy / lcP.w * 0.5 + 0.5;
             float R = 0.5 * uBeamTan / TAN_SHADOW;
+            float Ri = 0.5 * uInnerBeamTan / TAN_SHADOW;
             // per-pixel rotation of the sample pattern (interleaved gradient noise): trades the
             // 1/16 coverage steps for fine grain that averages out across neighbouring pixels
             float rot = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
             float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.00583715, 0.06711056))));   // radial jitter: concentric blockers would otherwise sit on fixed tap rings
-            float cov = 0.0, loc = tapBlocked(uv0, w);
+            float cov = 0.0, covI = 0.0, loc = tapBlocked(uv0, w);
             for (int i = 0; i < 16; i++) {
               float a = (float(i) + 0.5) * GOLDEN + rot;
-              cov += tapBlocked(vec2(0.5) + R * sqrt((float(i) + jit) / 16.0) * vec2(cos(a), sin(a)), w);
+              vec2 dir = vec2(cos(a), sin(a));
+              float rr = sqrt((float(i) + jit) / 16.0);   // unit-disc radius of this tap, scaled per cone
+              cov += tapBlocked(vec2(0.5) + R * rr * dir, w);
+              if (Ri > 0.0) covI += tapBlocked(vec2(0.5) + Ri * rr * dir, w);
             }
             for (int k = 0; k < 4; k++) {
               float a = float(k) * 1.570796 + rot;   // ring of 4 taps at the penumbra radius
               loc += tapBlocked(uv0 + PENUMBRA_UV * vec2(cos(a), sin(a)), w);
             }
-            return 1.0 - (loc / 5.0) * (cov / 16.0);
+            litO = 1.0 - (loc / 5.0) * (cov / 16.0);
+            litI = 1.0 - (loc / 5.0) * (covI / 16.0);
           }
           // Lit chord of the sight ray (origin offset b = eye - light, direction rd)
           // through the cone of K = 1 + tan^2(half-angle): lateral surface ^ axial
@@ -1950,19 +1965,33 @@ function updateBeamGlow() {
             // reads as a dense, near-solid core; a grazing slice near the
             // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength
             // of the whole beam (outer haze + inner core).
-            float tau = DENSITY * (chordLit + INNER_DENSITY * chordInner) / uDist;   // optical depth of the whole chord
-            // SHADOW INSIDE THE GLOW: the haze is lit fog, so its brightness is the integral of
-            // (local lit fraction x density x transmittance) along the chord. Split the chord in
-            // two halves, each lit by beamLit() at its midpoint (1/4 and 3/4); with T1 = the
-            // transmittance of the first half, half 1 contributes (1-T1)*lit1 and half 2
-            // T1*(1-T1)*lit2. With lit = 1 everywhere this is exactly 1 - exp(-tau), the
-            // unshadowed Beer-Lambert opacity; a blocker only scales the halves it shadows.
+            float tauO = DENSITY * chordLit / uDist;                      // outer haze optical depth over the whole chord
+            float tauI = DENSITY * INNER_DENSITY * chordInner / uDist;    // extra optical depth of the inner core
+            float tau = tauO + tauI;                                      // optical depth of the whole chord
+            // SHADOW INSIDE THE GLOW, TWO CONES. The haze is lit fog: its brightness is the integral
+            // of (lit fraction x extinction x transmittance) along the chord. Two media share the
+            // chord with optical depth tauO (outer cone) and tauI (inner cone, inside the outer one).
+            // Split the chord in two halves (midpoints at 1/4 and 3/4); each half holds half of
+            // each cone's optical depth, so its transmittance is T1 = exp(-0.5 * (tauO + tauI)).
+            // Fog scatters in proportion to its own extinction and each cone is lit by its OWN
+            // lit fraction at the half's midpoint, so a half's lit fraction is the
+            // extinction-weighted mean   Lk = (tauO*litO_k + tauI*litI_k) / (tauO + tauI).
+            // Half 1 contributes (1 - T1) * L1 and half 2 T1 * (1 - T1) * L2, so
+            //   alpha = uOpacity * (1 - T1) * (L1 + T1 * L2).
+            // With every lit = 1 this is (1 - T1)(1 + T1) = 1 - exp(-tau), exactly the unshadowed
+            // Beer-Lambert opacity; a blocker only scales the fog it actually shadows.
             vec3 P1 = ro + rd * (tS + 0.25 * chordLit);
             vec3 P2 = ro + rd * (tS + 0.75 * chordLit);
-            float lit1 = beamLit(P1, dot(P1 - uLightPos, uLightDir));
-            float lit2 = beamLit(P2, dot(P2 - uLightPos, uLightDir));
+            float lo1, li1, lo2, li2;
+            beamLit(P1, dot(P1 - uLightPos, uLightDir), lo1, li1);
+            beamLit(P2, dot(P2 - uLightPos, uLightDir), lo2, li2);
+            float L1 = (tauO * lo1 + tauI * li1) / tau;   // tau >= tauO > 0 because chordLit > 0
+            float L2 = (tauO * lo2 + tauI * li2) / tau;
             float T1 = exp(-0.5 * tau);
-            float alpha = uOpacity * (1.0 - T1) * (lit1 + T1 * lit2);
+            float alpha = uOpacity * (1.0 - T1) * (L1 + T1 * L2);
+            // BEAM DEBUG: lit-fraction colormap. R = outer lit at 1/4 chord, G = outer lit at 3/4,
+            // B = inner (core) lit at 1/4; opaque so the raw values read directly. OFF = normal path.
+            if (uBeamDebug > 0.5) { gl_FragColor = vec4(lo1, lo2, li1, 1.0); return; }
             gl_FragColor = vec4(BEAM_COLOR, alpha);
           }`,
       })
@@ -1987,6 +2016,7 @@ function updateBeamGlow() {
     const innerBc = scaledCone(Math.min(beamDiameter, innerBeamDiameter));
     beamGlow.material.uniforms.uInnerBeamTan.value = innerBc.tan;
     beamGlow.material.uniforms.uInnerBeamK.value = innerBc.k;
+    beamGlow.material.uniforms.uBeamDebug.value = beamDebug ? 1 : 0;
     beamGlow.visible = flashBeam && flashlightMode && beamDiameter > 0;
     beamGlow.material.uniforms.uOpacity.value = (beamGlowLevel / 100) * 0.9;   // BEAM GLOW setting (must read over bright passthrough)
   }
@@ -2018,6 +2048,12 @@ function toggleFlashlightMode() {
   }
   applyDarknessLevels();   // overlay opacity follows the mode: slider value ON, 0 (100% lit) OFF
 
+}
+
+function toggleBeamDebug() {
+  beamDebug = !beamDebug;
+  localStorage.setItem('mrh-beam-debug', beamDebug ? '1' : '0');
+  updateBeamGlow();
 }
 
 function toggleMonster() {
@@ -2347,7 +2383,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 1048;
+  settingsCanvas.height = 1106;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2357,7 +2393,7 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1048 / 758), mat);   // same metres-per-pixel as before
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1106 / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
@@ -2369,7 +2405,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 1048;
+  const W = 512, H = 1106;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2398,7 +2434,8 @@ function updateSettingsPanel() {
     { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 },
     { text: 'INNER BEAM DIAMETER: ' + innerBeamDiameter + '%', y: 872 },
     { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 },
-    { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 }
+    { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 },
+    { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {

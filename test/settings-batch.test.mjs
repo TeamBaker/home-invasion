@@ -50,26 +50,26 @@ test('MONSTER setting: persisted toggle row, trigger/enter only, gates AI + rend
   assert.ok(/mrh-monster', monsterOn \? '1' : '0'/.test(fn));
 });
 
-test('settings panel: 17 rows, canvas grew by one row, cursor reaches row 16', () => {
-  assert.ok(main.includes('settingsCanvas.height = 1048;') && main.includes('1.036 * 1048 / 758') && main.includes('const W = 512, H = 1048;'));
+test('settings panel: 18 rows, canvas grew by one row, cursor reaches row 17', () => {
+  assert.ok(main.includes('settingsCanvas.height = 1106;') && main.includes('1.036 * 1106 / 758') && main.includes('const W = 512, H = 1106;'));
   const rows = main.match(/const rows = \[([\s\S]*?)\n  \];/)[1];
   const ys = [...rows.matchAll(/y: (\d+)/g)].map((m) => +m[1]);
-  assert.equal(ys.length, 17);
+  assert.equal(ys.length, 18);
   ys.forEach((y, i) => assert.equal(y, 60 + 58 * i, 'row ' + i + ' keeps the 58px pitch'));
-  assert.ok(ys[16] + 26 < 1048 - 8, 'last row inside the card');
-  assert.ok(main.includes("settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 16)") && main.includes('Math.min(16, settingsCursor + 1)'));
+  assert.ok(ys[17] + 26 < 1106 - 8, 'last row inside the card');
+  assert.ok(main.includes("settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 17)") && main.includes('Math.min(17, settingsCursor + 1)'));
 });
 
 test('FLASHLIGHT MODE persists (new key), restored at the end of boot; every flashlight slider/toggle has a key', () => {
   assert.ok(/function toggleFlashlightMode\(\) \{\n  flashlightMode = !flashlightMode;\n  localStorage\.setItem\('mrh-flashlight-mode', flashlightMode \? '1' : '0'\);/.test(main));
   assert.ok(main.trimEnd().endsWith("if (localStorage.getItem('mrh-flashlight-mode') === '1') toggleFlashlightMode();"));
   for (const k of ['mrh-room-brightness', 'mrh-mask-strength', 'mrh-flash-dist', 'mrh-flash-fade', 'mrh-flash-beam', 'mrh-flash-thru2',
-    'mrh-light-blur', 'mrh-blur-dyn', 'mrh-beam-glow', 'mrh-flash-over2', 'mrh-beam-diam', 'mrh-light-diam', 'mrh-inner-beam-diam', 'mrh-inner-light-diam']) {
+    'mrh-light-blur', 'mrh-blur-dyn', 'mrh-beam-glow', 'mrh-flash-over2', 'mrh-beam-diam', 'mrh-light-diam', 'mrh-inner-beam-diam', 'mrh-inner-light-diam', 'mrh-beam-debug']) {
     assert.ok(main.includes(`localStorage.getItem('${k}')`) && main.includes(`localStorage.setItem('${k}'`), k);
   }
 });
 
-test('version stamp is shadow70 everywhere in index.html', () => {
+test('version stamp is shadow71 everywhere in index.html', () => {
   const stamps = new Set(html.match(/v=shadow\d+/g));
-  assert.deepEqual([...stamps], ['v=shadow70']);
+  assert.deepEqual([...stamps], ['v=shadow71']);
 });
