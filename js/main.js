@@ -1741,14 +1741,11 @@ function updateBeamGlow() {
     
     // Shadow-bias constants, same source as the receiver shader (flashlight.js FLASH).
     const beamBiasSlope = (FLASH.biasSlopeTexels * (2 * Math.tan(((FLASH.coneAngle + FLASH.fovMargin) * Math.PI) / 360)) / FLASH.shadowRes).toExponential(6);
-    // The beam exists ONLY where the light itself reaches: each fragment projects
-    // into the flashlight's shadow map (the same map the receivers sample) and is
-    // discarded when the light is blocked on the way to it. The caster set behind
-    // that map already follows SHINE THRU FURNITURE, so the beam stops at walls,
-    // the floor and the monster — and at furniture exactly when the light does —
-    // with no occlusion system of its own. The old nested depth pre-pass is gone:
-    // the shadow map already holds everything it wrote, and nested renders inside
-    // the XR frame are the known Quest corruption class.
+    // SHADOW INSIDE THE GLOW (shadow69): a blocker never deletes beam. Each fragment's
+    // sight-ray chord is lit by beamLit(): 1 - (local blocked) x (fraction of the beam's
+    // cross-section blocked at that depth), both read from the flashlight's shadow map
+    // (the same map the receivers sample, so SHINE THRU FURNITURE etc. apply). Nested
+    // renders inside the XR frame are the known Quest corruption class, so no pre-pass.
     beamGlow = new THREE.Mesh(
       beamGeom,
       new THREE.ShaderMaterial({
@@ -1768,6 +1765,7 @@ function updateBeamGlow() {
           // INNER BEAM DIAMETER: inner visible cone width
           uInnerBeamTan: { value: scaledCone(50).tan },
           uInnerBeamK: { value: scaledCone(50).k },
+          uFloorY: { value: 0 },
         }),
         vertexShader: `
           varying vec3 vWorld;
@@ -1781,11 +1779,12 @@ function updateBeamGlow() {
           uniform mat4 uLightVP;
           uniform sampler2D uShadow;
           uniform float uDist;
+          uniform float uFloorY;     // world height of the floor: the beam never exists below it
           uniform float uOpacity;
           uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
-          uniform float uBeamK;     // 1 + uBeamTan²
+          uniform float uBeamK;     // 1 + uBeamTan^2
           uniform float uInnerBeamTan;   // tan(half-angle) of the INNER visible cone (INNER BEAM DIAMETER; 0 = no core)
-          uniform float uInnerBeamK;     // 1 + uInnerBeamTan²
+          uniform float uInnerBeamK;     // 1 + uInnerBeamTan^2
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
           const float NEAR = ${FLASH.near};
@@ -1793,26 +1792,67 @@ function updateBeamGlow() {
           const float BIAS_SLOPE = ${beamBiasSlope};
           const float MAX_SLOPE = ${FLASH.maxSlope.toFixed(1)};
           #define TAN_HALF uBeamTan
-          const float DENSITY = 3.0;                     // full-length chord → 95% of uOpacity
+          const float DENSITY = 3.0;                     // full-length chord -> 95% of uOpacity
           const vec3 BEAM_COLOR = vec3(1.0, 0.96, 0.86); // warm light-coloured haze
-          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3× the outer haze)
+          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3x the outer haze)
           const float BIG = 1e6;
           float linZ(float z) {
             float ndc = z * 2.0 - 1.0;
             return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
           }
-          // Lit chord of the sight ray (origin offset b = eye − light, direction rd)
-          // through the cone of K = 1 + tan²(half-angle): lateral surface ∩ axial
-          // slab [s0, s1] ∩ lit part (w ≤ wMax). Returns ≤ 0 when the ray misses.
-          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax) {
-            // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
-            // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
+          // ---- SHADOW INSIDE THE GLOW (shadow69) ----
+          // Shadow-frustum half-angle tangent: uv = 0.5 * tan(angle) / TAN_SHADOW + 0.5.
+          const float TAN_SHADOW = ${Math.tan((shadowFov(FLASH) * Math.PI) / 360).toFixed(6)};
+          // Penumbra radius in uv = the receivers' own PCF reach (pcfRadius taps x pcfSpacing texels).
+          const float PENUMBRA_UV = ${((FLASH.pcfRadius * FLASH.pcfSpacing) / FLASH.shadowRes).toFixed(6)};
+          const float GOLDEN = 2.399963;   // Vogel disc angle step (pi * (3 - sqrt 5)), even disc coverage
+          // 1 when the shadow map's blocker along this uv's light ray is nearer than depth w.
+          // Bias as the receivers: constant + slope term, slope = tan of the ray's angle to the axis.
+          float tapBlocked(vec2 uv, float w) {
+            float o = linZ(texture2D(uShadow, uv).r);
+            float tn = min(length(uv - vec2(0.5)) * 2.0 * TAN_SHADOW, MAX_SLOPE);
+            return w > o + BIAS_CONST + BIAS_SLOPE * o * tn ? 1.0 : 0.0;
+          }
+          // Lit fraction (0..1) of fog at world point P, w = its depth along the axis.
+          //   coverage C = fraction of the beam's CROSS-SECTION at depth w that is blocked:
+          //                the cone's disc around the axis (radius R in uv = the beam's
+          //                angular size seen from the light) is sampled on a Vogel spiral;
+          //                a tap counts when its blocker is nearer than w.
+          //   local   L = how blocked P's own light ray is (ring of radius PENUMBRA_UV: soft edge).
+          // Fog in the shadow is lit by the part of the cone that is NOT blocked, so it
+          // keeps 1 - C (never 0 unless the blocker covers the whole cone); fog beside
+          // the shadow (L = 0) is untouched; L ramps over the penumbra.
+          float beamLit(vec3 P, float w) {
+            vec4 lcP = uLightVP * vec4(P, 1.0);
+            vec2 uv0 = lcP.xy / lcP.w * 0.5 + 0.5;
+            float R = 0.5 * uBeamTan / TAN_SHADOW;
+            // per-pixel rotation of the sample pattern (interleaved gradient noise): trades the
+            // 1/16 coverage steps for fine grain that averages out across neighbouring pixels
+            float rot = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.00583715, 0.06711056))));   // radial jitter: concentric blockers would otherwise sit on fixed tap rings
+            float cov = 0.0, loc = tapBlocked(uv0, w);
+            for (int i = 0; i < 16; i++) {
+              float a = (float(i) + 0.5) * GOLDEN + rot;
+              cov += tapBlocked(vec2(0.5) + R * sqrt((float(i) + jit) / 16.0) * vec2(cos(a), sin(a)), w);
+            }
+            for (int k = 0; k < 4; k++) {
+              float a = float(k) * 1.570796 + rot;   // ring of 4 taps at the penumbra radius
+              loc += tapBlocked(uv0 + PENUMBRA_UV * vec2(cos(a), sin(a)), w);
+            }
+            return 1.0 - (loc / 5.0) * (cov / 16.0);
+          }
+          // Lit chord of the sight ray (origin offset b = eye - light, direction rd)
+          // through the cone of K = 1 + tan^2(half-angle): lateral surface ^ axial
+          // slab [s0, s1] ^ lit part (w <= wMax). Returns <= 0 when the ray misses.
+          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax, out float tStart) {
+            // lateral surface: f(t) = |q|^2 - K*w^2 <= 0, q = b + t*rd, K = 1 + tan^2(half-angle)
+            // (perp^2 <= w^2*tan^2  <=>  |q|^2 - w^2 <= w^2*tan^2). f = A t^2 + 2B t + C.
             float A = 1.0 - K * da * da;
             float B = dot(b, rd) - K * wb * da;
             float C = dot(b, b) - K * wb * wb;
             float enter, leave;
             if (abs(A) < 1e-6) {
-              // ray parallel to a cone generator: f is linear, 2B t + C ≤ 0
+              // ray parallel to a cone generator: f is linear, 2B t + C <= 0
               if (abs(B) < 1e-9) { if (C > 0.0) return -1.0; enter = -BIG; leave = BIG; }
               else if (B > 0.0)  { enter = -BIG; leave = -C / (2.0 * B); }
               else               { enter = -C / (2.0 * B); leave = BIG; }
@@ -1826,51 +1866,44 @@ function updateBeamGlow() {
                 float r0 = (-B - sq) / A, r1 = (-B + sq) / A;
                 float lo = min(r0, r1), hi = max(r0, r1);
                 if (A > 0.0) { enter = lo; leave = hi; }   // shallow ray: crosses the side twice
-                // steep ray (incl. parallel to the axis): f ≤ 0 outside [lo, hi];
-                // the w ≥ 0 nappe is the far end of the ray when it runs down the axis
+                // steep ray (incl. parallel to the axis): f <= 0 outside [lo, hi];
+                // the w >= 0 nappe is the far end of the ray when it runs down the axis
                 else if (da > 0.0) { enter = hi; leave = BIG; }
                 else               { enter = -BIG; leave = lo; }
               }
             }
-            // (the slab's w ≥ 0 bound also rejects the mirror nappe)
+            // (the slab's w >= 0 bound also rejects the mirror nappe)
             float E = max(enter, s0);
             float X = min(leave, s1);
-            // clip the chord to the LIT part: w(t) ≤ wMax
+            // clip the chord to the LIT part: w(t) <= wMax
             float litStart = E, litEnd = X;
             if (abs(da) >= 1e-6) {
               float tLit = (wMax - wb) / da;
               if (da > 0.0) litEnd = min(X, tLit); else litStart = max(E, tLit);
             }
+            tStart = litStart;
             return litEnd - litStart;
           }
           void main() {
             // (no distance discard here: the beam's far end is the exact axial
-            // slab w ≤ uDist below — a radial |toL| > uDist test wrongly cut away
+            // slab w <= uDist below - a radial |toL| > uDist test wrongly cut away
             // the base cap, i.e. the whole beam when looking down its axis)
-            vec3 toL = uLightPos - vWorld;
-            vec3 L = normalize(toL);
-            float coneDot = dot(-L, uLightDir);
-            float tanT = min(sqrt(max(1.0 - coneDot * coneDot, 0.0)) / coneDot, MAX_SLOPE);
-            vec4 lc = uLightVP * vec4(vWorld, 1.0);
-            vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
-            float occ = linZ(texture2D(uShadow, uv).r);
-            // ── per-pixel THICKNESS → OPACITY ──
+            // -- per-pixel THICKNESS -> OPACITY --
             // Cast the sight ray through the beam geometry: its chord inside the
-            // finite cone (lateral surface + axial slab 0 ≤ w ≤ uDist), clipped to
-            // where the light still reaches (w ≤ wMax, the shadow map's blocker
-            // depth for this ray — exact for rays parallel to the axis, a good
+            // finite cone (lateral surface + axial slab 0 <= w <= uDist), clipped to
+            // where the light still reaches (w <= wMax, the shadow map's blocker
+            // depth for this ray - exact for rays parallel to the axis, a good
             // estimate obliquely). The longer the lit chord, the more opaque.
             vec3 ro = cameraPosition;
             vec3 rd = normalize(vWorld - ro);
             vec3 b = ro - uLightPos;
             float da = dot(rd, uLightDir);
             float wb = dot(b, uLightDir);
-            float wMax = occ + BIAS_CONST + BIAS_SLOPE * occ * tanT;
-            // axial slab: w(t) = wb + t·da within [0, uDist], and t ≥ 0 (ahead of the eye)
+            float wMax = uDist;   // the beam is never clipped at a blocker: shadow69 DIMS it (beamLit) instead of deleting it
+            // axial slab: w(t) = wb + t*da within [0, uDist], and t >= 0 (ahead of the eye)
             float s0, s1;
             if (abs(da) < 1e-6) {
               if (wb < 0.0 || wb > uDist) discard;
-              if (wb > wMax) discard;          // ray runs across the axis beyond the blocker
               s0 = 0.0; s1 = BIG;
             } else {
               float tw0 = -wb / da;
@@ -1878,38 +1911,64 @@ function updateBeamGlow() {
               s0 = max(min(tw0, tw1), 0.0);
               s1 = max(tw0, tw1);
             }
-            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax);
+            float tS, tSi;
+            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax, tS);
             if (chordLit <= 0.0) discard;
             // INNER BEAM DIAMETER: the inner cone shares the axis, slab and lit clip,
             // and lies inside the outer cone, so its chord is a sub-segment of the
-            // outer one — same occlusion, and it shrinks smoothly to 0 at the core's
+            // outer one - same occlusion, and it shrinks smoothly to 0 at the core's
             // silhouette (no hard band). It is denser haze, so the core reads brighter.
-            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax), 0.0) : 0.0;
-            // Beer–Lambert: opacity = 1 − exp(−density · chord). Density is scaled
+            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax, tSi), 0.0) : 0.0;
+            // The beam never exists below the floor plane: clip the chord to y >= uFloorY
+            // (walls/floor are blockers too, but the floor is the one that can only
+            // PARTIALLY cover the cone, which dimming alone would leave leaking).
+            float tE = tS + chordLit;
+            if (abs(rd.y) > 1e-6) {
+              float tF = (uFloorY - ro.y) / rd.y;
+              if (rd.y > 0.0) tS = max(tS, tF); else tE = min(tE, tF);
+            } else if (ro.y < uFloorY) discard;
+            float newLen = tE - tS;
+            if (newLen <= 0.0) discard;
+            chordInner *= newLen / chordLit;   // inner chord is a sub-segment: scale with the clip (exact when the clip hits both ends equally)
+            chordLit = newLen;
+            // Beer-Lambert: opacity = 1 - exp(-density * chord). Density is scaled
             // to the beam length so a full-length chord (looking down the axis)
             // reads as a dense, near-solid core; a grazing slice near the
             // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength
             // of the whole beam (outer haze + inner core).
-            float alpha = uOpacity * (1.0 - exp(-DENSITY * (chordLit + INNER_DENSITY * chordInner) / uDist));
+            float tau = DENSITY * (chordLit + INNER_DENSITY * chordInner) / uDist;   // optical depth of the whole chord
+            // SHADOW INSIDE THE GLOW: the haze is lit fog, so its brightness is the integral of
+            // (local lit fraction x density x transmittance) along the chord. Split the chord in
+            // two halves, each lit by beamLit() at its midpoint (1/4 and 3/4); with T1 = the
+            // transmittance of the first half, half 1 contributes (1-T1)*lit1 and half 2
+            // T1*(1-T1)*lit2. With lit = 1 everywhere this is exactly 1 - exp(-tau), the
+            // unshadowed Beer-Lambert opacity; a blocker only scales the halves it shadows.
+            vec3 P1 = ro + rd * (tS + 0.25 * chordLit);
+            vec3 P2 = ro + rd * (tS + 0.75 * chordLit);
+            float lit1 = beamLit(P1, dot(P1 - uLightPos, uLightDir));
+            float lit2 = beamLit(P2, dot(P2 - uLightPos, uLightDir));
+            float T1 = exp(-0.5 * tau);
+            float alpha = uOpacity * (1.0 - T1) * (lit1 + T1 * lit2);
             gl_FragColor = vec4(BEAM_COLOR, alpha);
           }`,
       })
     );
     beamGlow.userData.len = beamLen;
     beamGlow.visible = false;
-    beamGlow.renderOrder = 2005;   // draw AFTER the darkness passes — else the darkness overlay paints over the beam
+    beamGlow.renderOrder = 2005;   // draw AFTER the darkness passes - else the darkness overlay paints over the beam
     flashlightModel.add(beamGlow);
   }
   
   if (beamGlow) {
     // BEAM DIAMETER: mesh is built for the stock cone; scale its cross-section
     // (axis = local Z, length untouched) and narrow the analytic cone to match.
-    // 0% = no visible beam (hidden — no zero-scale matrix is ever drawn).
+    // 0% = no visible beam (hidden - no zero-scale matrix is ever drawn).
     const bc = scaledCone(beamDiameter);
     const bs = beamDiameter / 100;
     if (bs > 0) beamGlow.scale.set(bs, bs, 1);
     beamGlow.material.uniforms.uBeamTan.value = bc.tan;
     beamGlow.material.uniforms.uBeamK.value = bc.k;
+    beamGlow.material.uniforms.uFloorY.value = (typeof room !== 'undefined' && room && room.floorY) || 0;
     // INNER BEAM DIAMETER: inner visible cone width
     const innerBc = scaledCone(Math.min(beamDiameter, innerBeamDiameter));
     beamGlow.material.uniforms.uInnerBeamTan.value = innerBc.tan;
