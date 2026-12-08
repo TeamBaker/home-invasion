@@ -23,6 +23,9 @@ export const FLASH = {
   biasConst: 0.004,       // metres of constant depth bias
   biasSlopeTexels: 1.5,   // slope-scaled bias, in shadow-map texels
   maxSlope: 8,            // clamp on tan(incidence) for the slope bias
+  pcfRadius: 3,           // soft shadow edge: (2r+1)^2 depth taps per lit fragment (r=3 -> 49)
+  pcfSpacing: 2,          // shadow-map texels between taps
+  pcfSigma: 2,            // Gaussian sigma of the tap weights, in taps (= 4 shadow texels): the edge ramp is ~10 texels, ~4 vis texels
 };
 
 export const shadowFov = (cfg = FLASH) => cfg.coneAngle + cfg.fovMargin;
@@ -127,11 +130,67 @@ export function isLit(p, n, eye, light, sampleDepth, cfg = FLASH, lightPct = 100
   return w - occ <= shadowBias(w, ndl, cfg);
 }
 
+/**
+ * Soft shadow edge. The occlusion test used to be ONE nearest-sampled compare per
+ * vis-field texel, i.e. a 100% hard step that the (much coarser) vis field then
+ * sampled: a staircase on every shadow boundary. Now each lit fragment averages
+ * (2r+1)^2 compares, Gaussian-weighted, `pcfSpacing` shadow texels apart, so the edge
+ * becomes a ~10-texel ramp (a few vis texels) with no tap heavier than ~7%.
+ *
+ * Each tap compares the RECEIVER-PLANE depth at the tap's own position (the ray
+ * through the tap meets the receiver's plane: w = N.(P-O) / N.(F + a R + b U)) against
+ * the stored depth, with the same bias as the centre tap. A fixed per-fragment depth
+ * would self-shadow (acne) on sloped surfaces as soon as taps leave the centre texel.
+ */
+export function pcfWeights(cfg = FLASH) {
+  const r = cfg.pcfRadius, g = [];
+  for (let k = -r; k <= r; k++) g.push(Math.exp(-0.5 * (k * k) / (cfg.pcfSigma * cfg.pcfSigma)));
+  const tot = g.reduce((a, b) => a + b, 0);
+  const row = g.map((x) => +(x / tot).toFixed(6));   // 1-D weights, sum ~1 (the 2-D kernel is the outer product)
+  return { radius: r, spacing: cfg.pcfSpacing, row, reach: r * cfg.pcfSpacing * Math.SQRT2 };
+}
+
+/**
+ * CPU mirror of the shader's soft shadow test: fraction (0..1) of the kernel that
+ * reaches the light for a receiver point `p` with normal `n`. 0 when the cone / range /
+ * facing gates fail (same gates as isLit). light = { pos, right, up, fwd }.
+ */
+export function shadowLitFraction(p, n, eye, light, sampleDepth, cfg = FLASH) {
+  const toL = sub(light.pos, p);
+  const d = len(toL);
+  if (d > cfg.range) return 0;
+  const L = [toL[0] / d, toL[1] / d, toL[2] / d];
+  if (-dot(L, light.fwd) < coneCos(cfg)) return 0;
+  let N = n;
+  if (dot(N, sub(eye, p)) < 0) N = [-N[0], -N[1], -N[2]];
+  const nl = len(N);
+  N = [N[0] / nl, N[1] / nl, N[2] / nl];
+  const ndl = dot(N, L);
+  if (ndl <= 0) return 0;
+  const { u, v, w } = lightProject(p, light, cfg);
+  const tanT = Math.min(Math.sqrt(Math.max(1 - ndl * ndl, 0)) / ndl, cfg.maxSlope);
+  const bias = cfg.biasConst + cfg.biasSlopeTexels * texelScale(cfg) * w * tanT;
+  const t = Math.tan((shadowFov(cfg) * Math.PI) / 360), texA = (2 * t) / cfg.shadowRes;
+  const nF = dot(N, light.fwd), nR = dot(N, light.right), nU = dot(N, light.up);
+  const den0 = nF + (u * 2 - 1) * t * nR + (v * 2 - 1) * t * nU;
+  const k = pcfWeights(cfg), lim = cfg.maxSlope * texelScale(cfg) * w * k.reach;
+  let lit = 0;
+  for (let j = -k.radius; j <= k.radius; j++) for (let i = -k.radius; i <= k.radius; i++) {
+    const ox = i * k.spacing, oy = j * k.spacing;
+    const den = den0 + (ox * nR + oy * nU) * texA;
+    const dW = Math.max(-lim, Math.min(lim, w * (Math.abs(den) > 1e-5 ? den0 / den : 1) - w));
+    const occ = linearizeDepth(sampleDepth(u + ox / cfg.shadowRes, v + oy / cfg.shadowRes), cfg.near, cfg.range);
+    if (w + dW - occ <= bias) lit += k.row[i + k.radius] * k.row[j + k.radius];
+  }
+  return lit;
+}
+
 const f = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
 /** GLSL for the receiver (stencil-writing) material — same predicate as isLit(). */
 export function receiverShaders(cfg = FLASH, opts = {}) {
   const thru = opts.thru === true;
+  const pcfK = pcfWeights(cfg);
   const vertexShader = /* glsl */ `
     varying vec3 vWorld;
     void main() {
@@ -160,6 +219,19 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
     const float BIAS_CONST = ${f(cfg.biasConst)};
     const float BIAS_SLOPE = ${(cfg.biasSlopeTexels * texelScale(cfg)).toExponential(6)};
     const float MAX_SLOPE = ${f(cfg.maxSlope)};
+    // Soft shadow edge (see pcfWeights): binomial taps, receiver-plane depth per tap.
+    const float SHADOW_RES = ${f(cfg.shadowRes)};
+    const float TAN_HALF = ${(Math.tan((shadowFov(cfg) * Math.PI) / 360)).toExponential(6)};
+    const float TEXEL_T = ${texelScale(cfg).toExponential(6)};
+    const float PCF_STEP = ${f(cfg.pcfSpacing)};
+    const float PCF_REACH = ${pcfK.reach.toFixed(4)};
+    uniform vec3 uLightRight;
+    uniform vec3 uLightUp;
+    float pcfW(int k) {
+      int a = abs(k);
+${pcfK.row.slice(pcfK.radius, -1).map((wv, a) => '      if (a == ' + a + ') return ' + f(wv) + ';').join('\n')}
+      return ${f(pcfK.row[2 * pcfK.radius])};
+    }
     uniform float uDist;
     uniform float uOverReach;
     uniform float uClass;
@@ -214,9 +286,26 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
       #endif
       vec4 lc = uLightVP * vec4(vWorld, 1.0);
       vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
-      float occ = linZ(texture2D(uShadow, uv).r);
       float tanT = min(sqrt(max(1.0 - ndl * ndl, 0.0)) / ndl, MAX_SLOPE);
-      if (lc.w - occ > BIAS_CONST + BIAS_SLOPE * lc.w * tanT) REJECT;
+      float bias = BIAS_CONST + BIAS_SLOPE * lc.w * tanT;
+      // Soft shadow edge: weighted fraction of the (2r+1)^2 taps that reach the light. Each tap
+      // compares the receiver-plane depth at its own position (no acne on slopes) with
+      // the same bias as the centre tap; the centre tap is exactly the old single test.
+      float nF = dot(N, uLightDir), nR = dot(N, uLightRight), nU = dot(N, uLightUp);
+      float den0 = nF + (uv.x * 2.0 - 1.0) * TAN_HALF * nR + (uv.y * 2.0 - 1.0) * TAN_HALF * nU;
+      float texA = 2.0 * TAN_HALF / SHADOW_RES;
+      float lim = MAX_SLOPE * TEXEL_T * lc.w * PCF_REACH;
+      float lit = 0.0;
+      for (int j = -${pcfK.radius}; j <= ${pcfK.radius}; j++) {
+        for (int i = -${pcfK.radius}; i <= ${pcfK.radius}; i++) {
+          vec2 o = vec2(float(i), float(j)) * PCF_STEP;
+          float den = den0 + (o.x * nR + o.y * nU) * texA;
+          float dW = clamp(lc.w * (abs(den) > 1e-5 ? den0 / den : 1.0) - lc.w, -lim, lim);
+          float occ = linZ(texture2D(uShadow, uv + o / SHADOW_RES).r);
+          lit += pcfW(i) * pcfW(j) * step(lc.w + dW - occ, bias);
+        }
+      }
+      if (lit <= 0.0) REJECT;
       
       // G = over-bright amount: the beam's FULL shape (same dimensions as the main
       // light; the FLASH FADE veil is NOT baked in — it is laid over the white
@@ -254,7 +343,7 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
         visibility += innerVisibility * innerUnveiled;
       }
       
-      gl_FragColor = vec4(veil, overShape * unveiled, uClass, visibility * unveiled);
+      gl_FragColor = vec4(veil, overShape * unveiled * lit, uClass, visibility * unveiled * lit);
     }`;
   return { vertexShader, fragmentShader };
 }

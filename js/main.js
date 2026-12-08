@@ -591,7 +591,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 16);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 17);
       updateSettingsPanel();
       return;
     }
@@ -665,6 +665,7 @@ addEventListener('keydown', (e) => {
         localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
       } else if (settingsCursor === 11) saveScan();
       else if (settingsCursor === 16) toggleMonster();
+      else if (settingsCursor === 17) toggleBeamDebug();
       updateSettingsPanel();
       return;
     }
@@ -701,6 +702,8 @@ const _storedFade = localStorage.getItem('mrh-flash-fade');
 let flashFade = _storedFade === null ? 30 : Math.max(0, Math.min(100, +(_storedFade) || 0));  // edge fade strength (0-100%)
 const _storedBeam = localStorage.getItem('mrh-flash-beam');
 let flashBeam = _storedBeam === null ? false : _storedBeam === '1';  // beam glow effect on/off
+const _storedBeamDbg = localStorage.getItem('mrh-beam-debug');
+let beamDebug = _storedBeamDbg === null ? false : _storedBeamDbg === '1';  // BEAM DEBUG: paint the beam with the lit-fraction colormap instead of BEAM_COLOR (default OFF)
 const _storedThru = localStorage.getItem('mrh-flash-thru2');
 let flashThruFurniture = _storedThru === null ? false : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
 const _storedBlur = localStorage.getItem('mrh-light-blur');
@@ -726,6 +729,8 @@ let flashlightOver = null;   // over-bright additive pass inside the light spot
 // Flashlight = one direct spotlight with a real shadow map (see js/flashlight.js for
 // cone / range / bias tuning). No raycasts, no bounce light.
 let lightCam = null;         // shadow camera = the flashlight
+let beamRT = null;           // shadow70: depth of ALL solid geometry, for the beam's coverage taps only
+let beamCasterScene = null;
 let shadowRT = null;         // depth-only shadow map
 let visRT = null;            // visibility render target (left eye)
 let visRT2 = null;           // visibility render target (right eye)
@@ -736,6 +741,10 @@ let blurCam = null;
 let blurMat = null;
 let blurQuad = null;
 let blurScene = null;
+// LIGHT BLUR kernel plan (texels of the 512 blur target): sigma per slider step,
+// tap spacing cap (spacing <= ~half the 6-8 texel edge ramps keeps the response smooth),
+// and the shader loop bound (24 taps each side covers sigma up to LIGHT BLUR 20 at the cap).
+const BLUR_SIGMA = 1.05, BLUR_MAX_SPACING = 3, BLUR_MAX_TAPS = 24;
 let visEyeL = null;          // dedicated camera for the visibility pass (left eye)
 let visEyeR = null;          // dedicated camera for the visibility pass (right eye)
 let casterScene = null;      // depth-pass proxies (separate scene → no recursion into main render)
@@ -842,6 +851,7 @@ function readInput() {
             localStorage.setItem('mrh-blur-dyn', blurDynOnly ? '1' : '0');
           } else if (settingsCursor === 11) saveScan();
           else if (settingsCursor === 16) toggleMonster();
+          else if (settingsCursor === 17) toggleBeamDebug();
           updateSettingsPanel();
         }
         settingsTriggerWasDown = triggerDown;
@@ -854,7 +864,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(16, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(17, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -1336,6 +1346,8 @@ function createFlashlight() {
     uLightPos: { value: new THREE.Vector3() },
     uLightDir: { value: new THREE.Vector3(0, 0, -1) },
     uLightVP: { value: new THREE.Matrix4() },
+    uLightRight: { value: new THREE.Vector3(1, 0, 0) },   // light basis for the soft-shadow receiver-plane depth
+    uLightUp: { value: new THREE.Vector3(0, 1, 0) },
     uShadow: { value: null },
     uDist: { value: 20 * 0.3048 },
     uOverReach: { value: (flashOver / 100) * flashFalloffFt * 0.3048 },
@@ -1447,27 +1459,48 @@ function createFlashlight() {
   blurTmpRT = new THREE.WebGLRenderTarget(512, 512, { depthBuffer: false, stencilBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   blurCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   blurMat = new THREE.ShaderMaterial({
-    uniforms: { tex: { value: null }, uOrig: { value: null }, uFinal: { value: 0 }, uDir: { value: new THREE.Vector2() } },
+    uniforms: { tex: { value: null }, uOrig: { value: null }, uFinal: { value: 0 }, uSpill: { value: 0.1 }, uTaps: { value: 1 }, uSigTaps: { value: 1 }, uDir: { value: new THREE.Vector2() } },
     vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `
       uniform sampler2D tex;
       uniform sampler2D uOrig;
       uniform float uFinal;
+      uniform float uSpill;
+      uniform float uTaps;
+      uniform float uSigTaps;
       uniform vec2 uDir;
       varying vec2 vUv;
       void main() {
-        vec4 sum = texture2D(tex, vUv) * 0.227027;
-        sum += (texture2D(tex, vUv + uDir * 1.3846) + texture2D(tex, vUv - uDir * 1.3846)) * 0.316216;
-        sum += (texture2D(tex, vUv + uDir * 3.2308) + texture2D(tex, vUv - uDir * 3.2308)) * 0.070270;
+        // Dense Gaussian: taps are spaced uDir apart (at most BLUR_MAX_SPACING texels,
+        // never more than half a sigma), so they always overlap and the edge response
+        // is a smooth ramp at ANY blur strength. (The old 5 taps sat 1.4-3.2 steps
+        // apart with a 1-texel footprint each: gaps between them = a staircase that
+        // got coarser as LIGHT BLUR went up.) uSigTaps = sigma / spacing, in taps.
+        vec4 sum = texture2D(tex, vUv);
+        float wsum = 1.0;
+        for (int i = 1; i <= 24; i++) {
+          float fi = float(i);
+          if (fi > uTaps) break;
+          float w = exp(-0.5 * fi * fi / (uSigTaps * uSigTaps));
+          sum += (texture2D(tex, vUv + uDir * fi) + texture2D(tex, vUv - uDir * fi)) * w;
+          wsum += 2.0 * w;
+        }
+        sum /= wsum;
         float cls = texture2D(tex, vUv).b;   // class channel: never blurred
         vec4 result = sum;
         if (uFinal > 0.5) {
-          // One-sided blur: darkness intrudes on the bright, never the reverse —
-          // the lit side loses its halo; the dark side keeps its hard edge.
+          // One-sided blur: darkness intrudes on the bright, light barely leaks onto the
+          // dark side. A hard min()/max() against the raw field welded the raw steep edge onto the
+          // dark side at every blur strength (the edge never softened, and the blur
+          // curve met it at a visible kink). Soft limit instead: the spill past the raw
+          // edge is capped at ~uSpill, C1-smooth, and uSpill grows with LIGHT BLUR.
           vec4 orig = texture2D(uOrig, vUv);
-          result.a = min(orig.a, result.a);
-          result.g = min(orig.g, result.g);
-          result.r = max(orig.r, result.r);   // FLASH FADE veil is darkness: it may only grow
+          float xa = max(result.a - orig.a, 0.0);
+          float xg = max(result.g - orig.g, 0.0);
+          float xr = max(orig.r - result.r, 0.0);
+          result.a -= xa * xa / (xa + uSpill);
+          result.g -= xg * xg / (xg + uSpill);
+          result.r += xr * xr / (xr + uSpill);   // FLASH FADE veil is darkness: it may only grow
         }
         gl_FragColor = vec4(result.r, result.g, cls, result.a);
       }`,
@@ -1487,6 +1520,16 @@ function createFlashlight() {
     depthTexture: new THREE.DepthTexture(res, res),
   });
   receiverMat.uniforms.uShadow.value = shadowRT.depthTexture;
+  beamRT = new THREE.WebGLRenderTarget(res, res, {
+    depthBuffer: true,
+    stencilBuffer: false,
+    generateMipmaps: false,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthTexture: new THREE.DepthTexture(res, res),
+  });
+  beamCasterScene = new THREE.Scene();
+  beamCasterScene.matrixWorldAutoUpdate = false;
   lightCam = new THREE.PerspectiveCamera(shadowFov(FLASH), 1, FLASH.near, FLASH.range);
   casterScene = new THREE.Scene();
   casterScene.matrixWorldAutoUpdate = false;   // proxies carry copied world matrices
@@ -1714,14 +1757,12 @@ function updateBeamGlow() {
     
     // Shadow-bias constants, same source as the receiver shader (flashlight.js FLASH).
     const beamBiasSlope = (FLASH.biasSlopeTexels * (2 * Math.tan(((FLASH.coneAngle + FLASH.fovMargin) * Math.PI) / 360)) / FLASH.shadowRes).toExponential(6);
-    // The beam exists ONLY where the light itself reaches: each fragment projects
-    // into the flashlight's shadow map (the same map the receivers sample) and is
-    // discarded when the light is blocked on the way to it. The caster set behind
-    // that map already follows SHINE THRU FURNITURE, so the beam stops at walls,
-    // the floor and the monster — and at furniture exactly when the light does —
-    // with no occlusion system of its own. The old nested depth pre-pass is gone:
-    // the shadow map already holds everything it wrote, and nested renders inside
-    // the XR frame are the known Quest corruption class.
+    // SHADOW INSIDE THE GLOW (shadow70): a blocker never deletes beam. Each fragment's
+    // sight-ray chord is lit by beamLit(): 1 - (local blocked) x (fraction of the beam's
+    // cross-section blocked at that depth), both read from beamRT (shadow70): a depth map of
+    // ALL solid shadow-casting geometry (walls, furniture, monster) that ignores SHINE THRU
+    // FURNITURE, which keeps governing surface lighting only. Nested
+    // renders inside the XR frame are the known Quest corruption class, so no pre-pass.
     beamGlow = new THREE.Mesh(
       beamGeom,
       new THREE.ShaderMaterial({
@@ -1741,6 +1782,9 @@ function updateBeamGlow() {
           // INNER BEAM DIAMETER: inner visible cone width
           uInnerBeamTan: { value: scaledCone(50).tan },
           uInnerBeamK: { value: scaledCone(50).k },
+          uFloorY: { value: 0 },
+          uBeamDepth: { value: beamRT.depthTexture },
+          uBeamDebug: { value: beamDebug ? 1 : 0 },
         }),
         vertexShader: `
           varying vec3 vWorld;
@@ -1752,13 +1796,15 @@ function updateBeamGlow() {
           uniform vec3 uLightPos;
           uniform vec3 uLightDir;
           uniform mat4 uLightVP;
-          uniform sampler2D uShadow;
+          uniform sampler2D uBeamDepth;   // shadow70: depth of ALL solid geometry (ignores SHINE THRU)
           uniform float uDist;
+          uniform float uFloorY;     // world height of the floor: the beam never exists below it
           uniform float uOpacity;
           uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
-          uniform float uBeamK;     // 1 + uBeamTan²
+          uniform float uBeamK;     // 1 + uBeamTan^2
           uniform float uInnerBeamTan;   // tan(half-angle) of the INNER visible cone (INNER BEAM DIAMETER; 0 = no core)
-          uniform float uInnerBeamK;     // 1 + uInnerBeamTan²
+          uniform float uBeamDebug;      // BEAM DEBUG: 1 = paint the lit-fraction colormap instead of BEAM_COLOR
+          uniform float uInnerBeamK;     // 1 + uInnerBeamTan^2
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
           const float NEAR = ${FLASH.near};
@@ -1766,26 +1812,76 @@ function updateBeamGlow() {
           const float BIAS_SLOPE = ${beamBiasSlope};
           const float MAX_SLOPE = ${FLASH.maxSlope.toFixed(1)};
           #define TAN_HALF uBeamTan
-          const float DENSITY = 3.0;                     // full-length chord → 95% of uOpacity
+          const float DENSITY = 3.0;                     // full-length chord -> 95% of uOpacity
           const vec3 BEAM_COLOR = vec3(1.0, 0.96, 0.86); // warm light-coloured haze
-          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3× the outer haze)
+          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3x the outer haze)
           const float BIG = 1e6;
           float linZ(float z) {
             float ndc = z * 2.0 - 1.0;
             return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
           }
-          // Lit chord of the sight ray (origin offset b = eye − light, direction rd)
-          // through the cone of K = 1 + tan²(half-angle): lateral surface ∩ axial
-          // slab [s0, s1] ∩ lit part (w ≤ wMax). Returns ≤ 0 when the ray misses.
-          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax) {
-            // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
-            // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
+          // ---- SHADOW INSIDE THE GLOW (shadow70) ----
+          // Shadow-frustum half-angle tangent: uv = 0.5 * tan(angle) / TAN_SHADOW + 0.5.
+          const float TAN_SHADOW = ${Math.tan((shadowFov(FLASH) * Math.PI) / 360).toFixed(6)};
+          // Penumbra radius in uv = the receivers' own PCF reach (pcfRadius taps x pcfSpacing texels).
+          const float PENUMBRA_UV = ${((FLASH.pcfRadius * FLASH.pcfSpacing) / FLASH.shadowRes).toFixed(6)};
+          const float GOLDEN = 2.399963;   // Vogel disc angle step (pi * (3 - sqrt 5)), even disc coverage
+          // 1 when the shadow map's blocker along this uv's light ray is nearer than depth w.
+          // Bias as the receivers: constant + slope term, slope = tan of the ray's angle to the axis.
+          float tapBlocked(vec2 uv, float w) {
+            float o = linZ(texture2D(uBeamDepth, uv).r);
+            float tn = min(length(uv - vec2(0.5)) * 2.0 * TAN_SHADOW, MAX_SLOPE);
+            return w > o + BIAS_CONST + BIAS_SLOPE * o * tn ? 1.0 : 0.0;
+          }
+          // Lit fractions (0..1) of fog at world point P, w = its depth along the axis, one per
+          // visible cone (outer haze, inner core), each by its OWN cross-section coverage:
+          //   coverage C = fraction of THAT cone's CROSS-SECTION at depth w that is blocked:
+          //                the cone's disc around the axis (radius R in uv = the cone's
+          //                angular size seen from the light: R = 0.5 * tan / TAN_SHADOW) is
+          //                sampled on a Vogel spiral; a tap counts when its blocker is nearer than w.
+          //   local   L = how blocked P's own light ray is (ring of radius PENUMBRA_UV: soft edge),
+          //                shared by both cones (it is a property of P, not of the cone).
+          // Fog in the shadow is lit by the part of the cone that is NOT blocked, so it
+          // keeps 1 - C (never 0 unless the blocker covers the whole cone); fog beside
+          // the shadow (L = 0) is untouched; L ramps over the penumbra. A rim blocker
+          // covers part of the outer disc but none of the inner one, so only the haze dims;
+          // a centred blocker covers the (smaller) inner disc more, so the core dims most.
+          void beamLit(vec3 P, float w, out float litO, out float litI) {
+            vec4 lcP = uLightVP * vec4(P, 1.0);
+            vec2 uv0 = lcP.xy / lcP.w * 0.5 + 0.5;
+            float R = 0.5 * uBeamTan / TAN_SHADOW;
+            float Ri = 0.5 * uInnerBeamTan / TAN_SHADOW;
+            // per-pixel rotation of the sample pattern (interleaved gradient noise): trades the
+            // 1/16 coverage steps for fine grain that averages out across neighbouring pixels
+            float rot = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.00583715, 0.06711056))));   // radial jitter: concentric blockers would otherwise sit on fixed tap rings
+            float cov = 0.0, covI = 0.0, loc = tapBlocked(uv0, w);
+            for (int i = 0; i < 16; i++) {
+              float a = (float(i) + 0.5) * GOLDEN + rot;
+              vec2 dir = vec2(cos(a), sin(a));
+              float rr = sqrt((float(i) + jit) / 16.0);   // unit-disc radius of this tap, scaled per cone
+              cov += tapBlocked(vec2(0.5) + R * rr * dir, w);
+              if (Ri > 0.0) covI += tapBlocked(vec2(0.5) + Ri * rr * dir, w);
+            }
+            for (int k = 0; k < 4; k++) {
+              float a = float(k) * 1.570796 + rot;   // ring of 4 taps at the penumbra radius
+              loc += tapBlocked(uv0 + PENUMBRA_UV * vec2(cos(a), sin(a)), w);
+            }
+            litO = 1.0 - (loc / 5.0) * (cov / 16.0);
+            litI = 1.0 - (loc / 5.0) * (covI / 16.0);
+          }
+          // Lit chord of the sight ray (origin offset b = eye - light, direction rd)
+          // through the cone of K = 1 + tan^2(half-angle): lateral surface ^ axial
+          // slab [s0, s1] ^ lit part (w <= wMax). Returns <= 0 when the ray misses.
+          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax, out float tStart) {
+            // lateral surface: f(t) = |q|^2 - K*w^2 <= 0, q = b + t*rd, K = 1 + tan^2(half-angle)
+            // (perp^2 <= w^2*tan^2  <=>  |q|^2 - w^2 <= w^2*tan^2). f = A t^2 + 2B t + C.
             float A = 1.0 - K * da * da;
             float B = dot(b, rd) - K * wb * da;
             float C = dot(b, b) - K * wb * wb;
             float enter, leave;
             if (abs(A) < 1e-6) {
-              // ray parallel to a cone generator: f is linear, 2B t + C ≤ 0
+              // ray parallel to a cone generator: f is linear, 2B t + C <= 0
               if (abs(B) < 1e-9) { if (C > 0.0) return -1.0; enter = -BIG; leave = BIG; }
               else if (B > 0.0)  { enter = -BIG; leave = -C / (2.0 * B); }
               else               { enter = -C / (2.0 * B); leave = BIG; }
@@ -1799,51 +1895,44 @@ function updateBeamGlow() {
                 float r0 = (-B - sq) / A, r1 = (-B + sq) / A;
                 float lo = min(r0, r1), hi = max(r0, r1);
                 if (A > 0.0) { enter = lo; leave = hi; }   // shallow ray: crosses the side twice
-                // steep ray (incl. parallel to the axis): f ≤ 0 outside [lo, hi];
-                // the w ≥ 0 nappe is the far end of the ray when it runs down the axis
+                // steep ray (incl. parallel to the axis): f <= 0 outside [lo, hi];
+                // the w >= 0 nappe is the far end of the ray when it runs down the axis
                 else if (da > 0.0) { enter = hi; leave = BIG; }
                 else               { enter = -BIG; leave = lo; }
               }
             }
-            // (the slab's w ≥ 0 bound also rejects the mirror nappe)
+            // (the slab's w >= 0 bound also rejects the mirror nappe)
             float E = max(enter, s0);
             float X = min(leave, s1);
-            // clip the chord to the LIT part: w(t) ≤ wMax
+            // clip the chord to the LIT part: w(t) <= wMax
             float litStart = E, litEnd = X;
             if (abs(da) >= 1e-6) {
               float tLit = (wMax - wb) / da;
               if (da > 0.0) litEnd = min(X, tLit); else litStart = max(E, tLit);
             }
+            tStart = litStart;
             return litEnd - litStart;
           }
           void main() {
             // (no distance discard here: the beam's far end is the exact axial
-            // slab w ≤ uDist below — a radial |toL| > uDist test wrongly cut away
+            // slab w <= uDist below - a radial |toL| > uDist test wrongly cut away
             // the base cap, i.e. the whole beam when looking down its axis)
-            vec3 toL = uLightPos - vWorld;
-            vec3 L = normalize(toL);
-            float coneDot = dot(-L, uLightDir);
-            float tanT = min(sqrt(max(1.0 - coneDot * coneDot, 0.0)) / coneDot, MAX_SLOPE);
-            vec4 lc = uLightVP * vec4(vWorld, 1.0);
-            vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
-            float occ = linZ(texture2D(uShadow, uv).r);
-            // ── per-pixel THICKNESS → OPACITY ──
+            // -- per-pixel THICKNESS -> OPACITY --
             // Cast the sight ray through the beam geometry: its chord inside the
-            // finite cone (lateral surface + axial slab 0 ≤ w ≤ uDist), clipped to
-            // where the light still reaches (w ≤ wMax, the shadow map's blocker
-            // depth for this ray — exact for rays parallel to the axis, a good
+            // finite cone (lateral surface + axial slab 0 <= w <= uDist), clipped to
+            // where the light still reaches (w <= wMax, the shadow map's blocker
+            // depth for this ray - exact for rays parallel to the axis, a good
             // estimate obliquely). The longer the lit chord, the more opaque.
             vec3 ro = cameraPosition;
             vec3 rd = normalize(vWorld - ro);
             vec3 b = ro - uLightPos;
             float da = dot(rd, uLightDir);
             float wb = dot(b, uLightDir);
-            float wMax = occ + BIAS_CONST + BIAS_SLOPE * occ * tanT;
-            // axial slab: w(t) = wb + t·da within [0, uDist], and t ≥ 0 (ahead of the eye)
+            float wMax = uDist;   // the beam is never clipped at a blocker: shadow70 DIMS it (beamLit) instead of deleting it
+            // axial slab: w(t) = wb + t*da within [0, uDist], and t >= 0 (ahead of the eye)
             float s0, s1;
             if (abs(da) < 1e-6) {
               if (wb < 0.0 || wb > uDist) discard;
-              if (wb > wMax) discard;          // ray runs across the axis beyond the blocker
               s0 = 0.0; s1 = BIG;
             } else {
               float tw0 = -wb / da;
@@ -1851,42 +1940,83 @@ function updateBeamGlow() {
               s0 = max(min(tw0, tw1), 0.0);
               s1 = max(tw0, tw1);
             }
-            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax);
+            float tS, tSi;
+            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax, tS);
             if (chordLit <= 0.0) discard;
             // INNER BEAM DIAMETER: the inner cone shares the axis, slab and lit clip,
             // and lies inside the outer cone, so its chord is a sub-segment of the
-            // outer one — same occlusion, and it shrinks smoothly to 0 at the core's
+            // outer one - same occlusion, and it shrinks smoothly to 0 at the core's
             // silhouette (no hard band). It is denser haze, so the core reads brighter.
-            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax), 0.0) : 0.0;
-            // Beer–Lambert: opacity = 1 − exp(−density · chord). Density is scaled
+            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax, tSi), 0.0) : 0.0;
+            // The beam never exists below the floor plane: clip the chord to y >= uFloorY
+            // (walls/floor are blockers too, but the floor is the one that can only
+            // PARTIALLY cover the cone, which dimming alone would leave leaking).
+            float tE = tS + chordLit;
+            if (abs(rd.y) > 1e-6) {
+              float tF = (uFloorY - ro.y) / rd.y;
+              if (rd.y > 0.0) tS = max(tS, tF); else tE = min(tE, tF);
+            } else if (ro.y < uFloorY) discard;
+            float newLen = tE - tS;
+            if (newLen <= 0.0) discard;
+            chordInner *= newLen / chordLit;   // inner chord is a sub-segment: scale with the clip (exact when the clip hits both ends equally)
+            chordLit = newLen;
+            // Beer-Lambert: opacity = 1 - exp(-density * chord). Density is scaled
             // to the beam length so a full-length chord (looking down the axis)
             // reads as a dense, near-solid core; a grazing slice near the
             // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength
             // of the whole beam (outer haze + inner core).
-            float alpha = uOpacity * (1.0 - exp(-DENSITY * (chordLit + INNER_DENSITY * chordInner) / uDist));
+            float tauO = DENSITY * chordLit / uDist;                      // outer haze optical depth over the whole chord
+            float tauI = DENSITY * INNER_DENSITY * chordInner / uDist;    // extra optical depth of the inner core
+            float tau = tauO + tauI;                                      // optical depth of the whole chord
+            // SHADOW INSIDE THE GLOW, TWO CONES. The haze is lit fog: its brightness is the integral
+            // of (lit fraction x extinction x transmittance) along the chord. Two media share the
+            // chord with optical depth tauO (outer cone) and tauI (inner cone, inside the outer one).
+            // Split the chord in two halves (midpoints at 1/4 and 3/4); each half holds half of
+            // each cone's optical depth, so its transmittance is T1 = exp(-0.5 * (tauO + tauI)).
+            // Fog scatters in proportion to its own extinction and each cone is lit by its OWN
+            // lit fraction at the half's midpoint, so a half's lit fraction is the
+            // extinction-weighted mean   Lk = (tauO*litO_k + tauI*litI_k) / (tauO + tauI).
+            // Half 1 contributes (1 - T1) * L1 and half 2 T1 * (1 - T1) * L2, so
+            //   alpha = uOpacity * (1 - T1) * (L1 + T1 * L2).
+            // With every lit = 1 this is (1 - T1)(1 + T1) = 1 - exp(-tau), exactly the unshadowed
+            // Beer-Lambert opacity; a blocker only scales the fog it actually shadows.
+            vec3 P1 = ro + rd * (tS + 0.25 * chordLit);
+            vec3 P2 = ro + rd * (tS + 0.75 * chordLit);
+            float lo1, li1, lo2, li2;
+            beamLit(P1, dot(P1 - uLightPos, uLightDir), lo1, li1);
+            beamLit(P2, dot(P2 - uLightPos, uLightDir), lo2, li2);
+            float L1 = (tauO * lo1 + tauI * li1) / tau;   // tau >= tauO > 0 because chordLit > 0
+            float L2 = (tauO * lo2 + tauI * li2) / tau;
+            float T1 = exp(-0.5 * tau);
+            float alpha = uOpacity * (1.0 - T1) * (L1 + T1 * L2);
+            // BEAM DEBUG: lit-fraction colormap. R = outer lit at 1/4 chord, G = outer lit at 3/4,
+            // B = inner (core) lit at 1/4; opaque so the raw values read directly. OFF = normal path.
+            if (uBeamDebug > 0.5) { gl_FragColor = vec4(lo1, lo2, li1, 1.0); return; }
             gl_FragColor = vec4(BEAM_COLOR, alpha);
           }`,
       })
     );
     beamGlow.userData.len = beamLen;
     beamGlow.visible = false;
-    beamGlow.renderOrder = 2005;   // draw AFTER the darkness passes — else the darkness overlay paints over the beam
+    beamGlow.renderOrder = 2005;   // draw AFTER the darkness passes - else the darkness overlay paints over the beam
     flashlightModel.add(beamGlow);
   }
   
   if (beamGlow) {
     // BEAM DIAMETER: mesh is built for the stock cone; scale its cross-section
     // (axis = local Z, length untouched) and narrow the analytic cone to match.
-    // 0% = no visible beam (hidden — no zero-scale matrix is ever drawn).
+    // 0% = no visible beam (hidden - no zero-scale matrix is ever drawn).
     const bc = scaledCone(beamDiameter);
     const bs = beamDiameter / 100;
     if (bs > 0) beamGlow.scale.set(bs, bs, 1);
     beamGlow.material.uniforms.uBeamTan.value = bc.tan;
     beamGlow.material.uniforms.uBeamK.value = bc.k;
+    beamGlow.material.uniforms.uFloorY.value = (typeof room !== 'undefined' && room && room.floorY) || 0;
     // INNER BEAM DIAMETER: inner visible cone width
     const innerBc = scaledCone(Math.min(beamDiameter, innerBeamDiameter));
     beamGlow.material.uniforms.uInnerBeamTan.value = innerBc.tan;
     beamGlow.material.uniforms.uInnerBeamK.value = innerBc.k;
+    beamGlow.material.uniforms.uBeamDebug.value = beamDebug ? 1 : 0;
     beamGlow.visible = flashBeam && flashlightMode && beamDiameter > 0;
     beamGlow.material.uniforms.uOpacity.value = (beamGlowLevel / 100) * 0.9;   // BEAM GLOW setting (must read over bright passthrough)
   }
@@ -1910,11 +2040,20 @@ function toggleFlashlightMode() {
   } else {
     if (flashlightModel) flashlightModel.visible = false;
     if (spotGroup) spotGroup.visible = false;
-    if (darknessOverlay) darknessOverlay.visible = true;   // static darkness back when the light is off
+    // FLASHLIGHT MODE OFF = the room is 100% lit, whatever ROOM BRIGHTNESS says (the slider's
+    // stored value is never touched; ON restores it, see applyDarknessLevels).
+    if (darknessOverlay) darknessOverlay.visible = false;
     if (coneDarkness) coneDarkness.visible = false;
     if (flashlightOver) flashlightOver.visible = false;
   }
+  applyDarknessLevels();   // overlay opacity follows the mode: slider value ON, 0 (100% lit) OFF
 
+}
+
+function toggleBeamDebug() {
+  beamDebug = !beamDebug;
+  localStorage.setItem('mrh-beam-debug', beamDebug ? '1' : '0');
+  updateBeamGlow();
 }
 
 function toggleMonster() {
@@ -2008,7 +2147,8 @@ function _syncProxy(src) {
   if (!p) {
     const recv = new THREE.Mesh(src.geometry, receiverMat);
     const cast = new THREE.Mesh(src.geometry, casterMat);
-    for (const m of [recv, cast]) {
+    const bcast = new THREE.Mesh(src.geometry, casterMat);   // shadow70: beam-only caster, never THRU-hidden
+    for (const m of [recv, cast, bcast]) {
       m.matrixAutoUpdate = false;
       m.matrixWorldAutoUpdate = false;
       m.raycast = _noRaycast;
@@ -2016,18 +2156,21 @@ function _syncProxy(src) {
     recv.renderOrder = 1990;                 // before the darkness overlay (2000)
     spotGroup.add(recv);
     casterScene.add(cast);
-    p = { recv, cast, stamp: 0 };
+    beamCasterScene.add(bcast);
+    p = { recv, cast, bcast, stamp: 0 };
     lightProxies.set(src, p);
   }
-  if (p.recv.geometry !== src.geometry) p.recv.geometry = p.cast.geometry = src.geometry;
+  if (p.recv.geometry !== src.geometry) p.recv.geometry = p.cast.geometry = p.bcast.geometry = src.geometry;
   p.stamp = proxyStamp;
   p.recv.matrixWorld.copy(src.matrixWorld);
   p.cast.matrixWorld.copy(src.matrixWorld);
+  p.bcast.matrixWorld.copy(src.matrixWorld);
   // SHINE THRU FURNITURE: furniture still writes its stencil (its pixels lose
   // the darkness using the light of the surface behind them) but never CASTS
   // shadows and is hidden in the visibility pass.
   const recvOnly = flashThruFurniture && src.userData.__furn === true;
   p.recv.material = recvOnly ? receiverMatThru : (src.userData.__furn === true ? receiverMat : receiverMatStruct);
+  p.bcast.visible = _worldVisible(src);
   p.cast.visible = _worldVisible(src) && !recvOnly;   // casters: three culls them to the light frustum
   // Receivers outside the beam are NOT skipped: an unlit surface in front of a lit one
   // must still win the vis depth test (and write zero light) or the lit surface behind
@@ -2083,6 +2226,8 @@ function renderFlashlightShadow(r) {
   u.uLightPos.value.copy(lightCam.position);
   u.uLightDir.value.set(0, 0, -1).applyQuaternion(lightCam.quaternion);
   u.uLightVP.value.multiplyMatrices(lightCam.projectionMatrix, lightCam.matrixWorldInverse);
+  u.uLightRight.value.setFromMatrixColumn(lightCam.matrixWorld, 0);   // in place, no allocation
+  u.uLightUp.value.setFromMatrixColumn(lightCam.matrixWorld, 1);
   u.uDist.value = flashFalloffFt * 0.3048;
   u.uOverReach.value = (flashOver / 100) * flashFalloffFt * 0.3048;
   u.uFade.value = flashFade / 100;
@@ -2106,6 +2251,7 @@ function renderFlashlightShadow(r) {
     if (p.stamp === proxyStamp) continue;
     spotGroup.remove(p.recv);
     casterScene.remove(p.cast);
+    beamCasterScene.remove(p.bcast);
     lightProxies.delete(src);
   }
 
@@ -2118,6 +2264,10 @@ function renderFlashlightShadow(r) {
   r.setRenderTarget(shadowRT);
   r.clear(false, true, false);
   r.render(casterScene, lightCam);
+  // shadow70: second depth-only pass, same light camera, ALL solid geometry, for beamLit().
+  r.setRenderTarget(beamRT);
+  r.clear(false, true, false);
+  r.render(beamCasterScene, lightCam);
   r.setRenderTarget(prevTarget);
   r.autoClear = autoClear;
   r.xr.enabled = xrEnabled;
@@ -2173,7 +2323,12 @@ function renderFlashlightShadow(r) {
     _thruHidden.length = 0;
     // Gaussian blur of the vis field (LIGHT BLUR): two separable passes per eye.
     if (lightBlur > 0) {
-      const stepUv = lightBlur * 0.64 / 512;
+      const sigma = lightBlur * BLUR_SIGMA;
+      const spacing = Math.min(0.5 * sigma, BLUR_MAX_SPACING);
+      const stepUv = spacing / 512;
+      blurMat.uniforms.uTaps.value = Math.min(Math.ceil(3 * sigma / spacing), BLUR_MAX_TAPS);
+      blurMat.uniforms.uSigTaps.value = sigma / spacing;
+      blurMat.uniforms.uSpill.value = lightBlur / 40;
       blurMat.uniforms.uFinal.value = 0;
       blurMat.uniforms.uDir.value.set(stepUv, 0);
       blurMat.uniforms.tex.value = visRT.texture;
@@ -2211,7 +2366,9 @@ function renderFlashlightShadow(r) {
 // and MASK REMOVAL (how much of the darkness the light spot erases).
 function applyDarknessLevels() {
   const base = 1.0 - (roomBrightness / 100);
-  if (darknessOverlay) darknessOverlay.material.opacity = base;
+  // Static darkness exists only with the flashlight ON (coneDarkness replaces it then);
+  // OFF = 100% brightness regardless of the slider.
+  if (darknessOverlay) darknessOverlay.material.opacity = flashlightMode ? base : 0;
   if (coneDarkness && coneDarkness.material.uniforms) {
     coneDarkness.material.uniforms.uRoomBrightness.value = roomBrightness;
     coneDarkness.material.uniforms.uMaskStrength.value = maskStrength;
@@ -2226,7 +2383,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 1048;
+  settingsCanvas.height = 1106;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2236,7 +2393,7 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1048 / 758), mat);   // same metres-per-pixel as before
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1106 / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
@@ -2248,7 +2405,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 1048;
+  const W = 512, H = 1106;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2277,7 +2434,8 @@ function updateSettingsPanel() {
     { text: 'LIGHT DIAMETER: ' + lightDiameter + '%', y: 814 },
     { text: 'INNER BEAM DIAMETER: ' + innerBeamDiameter + '%', y: 872 },
     { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 },
-    { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 }
+    { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 },
+    { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
