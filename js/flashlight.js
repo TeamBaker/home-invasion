@@ -23,6 +23,7 @@ export const FLASH = {
   biasConst: 0.004,       // metres of constant depth bias
   biasSlopeTexels: 1.5,   // slope-scaled bias, in shadow-map texels
   maxSlope: 8,            // clamp on tan(incidence) for the slope bias
+  beamMarchSteps: 32,     // GPU budget: shadow-map taps along a sight ray's chord in the beam haze (lit length is interpolated between taps)
   pcfRadius: 3,           // soft shadow edge: (2r+1)^2 depth taps per lit fragment (r=3 -> 49)
   pcfSpacing: 2,          // shadow-map texels between taps
   pcfSigma: 2,            // Gaussian sigma of the tap weights, in taps (= 4 shadow texels): the edge ramp is ~10 texels, ~4 vis texels

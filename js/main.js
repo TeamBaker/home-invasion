@@ -1783,9 +1783,9 @@ function updateBeamGlow() {
           uniform float uDist;
           uniform float uOpacity;
           uniform float uBeamTan;   // tan(half-angle) of the VISIBLE cone (BEAM DIAMETER)
-          uniform float uBeamK;     // 1 + uBeamTan²
+          uniform float uBeamK;     // 1 + uBeamTan^2
           uniform float uInnerBeamTan;   // tan(half-angle) of the INNER visible cone (INNER BEAM DIAMETER; 0 = no core)
-          uniform float uInnerBeamK;     // 1 + uInnerBeamTan²
+          uniform float uInnerBeamK;     // 1 + uInnerBeamTan^2
           varying vec3 vWorld;
           const float RANGE = ${FLASH.range.toFixed(1)};
           const float NEAR = ${FLASH.near};
@@ -1793,84 +1793,88 @@ function updateBeamGlow() {
           const float BIAS_SLOPE = ${beamBiasSlope};
           const float MAX_SLOPE = ${FLASH.maxSlope.toFixed(1)};
           #define TAN_HALF uBeamTan
-          const float DENSITY = 3.0;                     // full-length chord → 95% of uOpacity
+          const float DENSITY = 3.0;                     // full-length chord -> 95% of uOpacity
           const vec3 BEAM_COLOR = vec3(1.0, 0.96, 0.86); // warm light-coloured haze
-          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3× the outer haze)
+          const float INNER_DENSITY = 2.0;               // extra haze density inside the inner cone (core = 3x the outer haze)
           const float BIG = 1e6;
+          const int REFINE = 8;   // bisection halvings per straddling step: dt/256 <= range/32/256 = 1.5 mm < the 2.3 mm shadow texel at 2 m
+          const int MARCH_STEPS = ${FLASH.beamMarchSteps};   // GPU budget: shadow-map taps per fragment along the chord (flashlight.js FLASH)
           float linZ(float z) {
             float ndc = z * 2.0 - 1.0;
             return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
           }
-          // Lit chord of the sight ray (origin offset b = eye − light, direction rd)
-          // through the cone of K = 1 + tan²(half-angle): lateral surface ∩ axial
-          // slab [s0, s1] ∩ lit part (w ≤ wMax). Returns ≤ 0 when the ray misses.
-          float litChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1, float wMax) {
-            // lateral surface: f(t) = |q|² − K·w² ≤ 0, q = b + t·rd, K = 1 + tan²(half-angle)
-            // (perp² ≤ w²·tan²  ⇔  |q|² − w² ≤ w²·tan²). f = A t² + 2B t + C.
+          // Chord [E, X] (ray parameter t) of the sight ray (origin offset b = eye - light,
+          // direction rd) inside the cone of K = 1 + tan^2(half-angle): lateral surface
+          // intersected with the axial slab [s0, s1]. X <= E means the ray misses.
+          vec2 coneChord(float K, vec3 b, vec3 rd, float da, float wb, float s0, float s1) {
+            // lateral surface: f(t) = |q|^2 - K*w^2 <= 0, q = b + t*rd, K = 1 + tan^2(half-angle)
+            // (perp^2 <= w^2*tan^2  <=>  |q|^2 - w^2 <= w^2*tan^2). f = A t^2 + 2B t + C.
             float A = 1.0 - K * da * da;
             float B = dot(b, rd) - K * wb * da;
             float C = dot(b, b) - K * wb * wb;
             float enter, leave;
             if (abs(A) < 1e-6) {
-              // ray parallel to a cone generator: f is linear, 2B t + C ≤ 0
-              if (abs(B) < 1e-9) { if (C > 0.0) return -1.0; enter = -BIG; leave = BIG; }
+              // ray parallel to a cone generator: f is linear, 2B t + C <= 0
+              if (abs(B) < 1e-9) { if (C > 0.0) return vec2(0.0); enter = -BIG; leave = BIG; }
               else if (B > 0.0)  { enter = -BIG; leave = -C / (2.0 * B); }
               else               { enter = -C / (2.0 * B); leave = BIG; }
             } else {
               float disc = B * B - A * C;
               if (disc < 0.0) {
-                if (A > 0.0) return -1.0;      // misses the cone entirely
-                enter = -BIG; leave = BIG;     // A < 0: inside the double cone all along
+                if (A > 0.0) return vec2(0.0);   // misses the cone entirely
+                enter = -BIG; leave = BIG;       // A < 0: inside the double cone all along
               } else {
                 float sq = sqrt(disc);
                 float r0 = (-B - sq) / A, r1 = (-B + sq) / A;
                 float lo = min(r0, r1), hi = max(r0, r1);
                 if (A > 0.0) { enter = lo; leave = hi; }   // shallow ray: crosses the side twice
-                // steep ray (incl. parallel to the axis): f ≤ 0 outside [lo, hi];
-                // the w ≥ 0 nappe is the far end of the ray when it runs down the axis
+                // steep ray (incl. parallel to the axis): f <= 0 outside [lo, hi];
+                // the w >= 0 nappe is the far end of the ray when it runs down the axis
                 else if (da > 0.0) { enter = hi; leave = BIG; }
                 else               { enter = -BIG; leave = lo; }
               }
             }
-            // (the slab's w ≥ 0 bound also rejects the mirror nappe)
-            float E = max(enter, s0);
-            float X = min(leave, s1);
-            // clip the chord to the LIT part: w(t) ≤ wMax
-            float litStart = E, litEnd = X;
-            if (abs(da) >= 1e-6) {
-              float tLit = (wMax - wb) / da;
-              if (da > 0.0) litEnd = min(X, tLit); else litStart = max(E, tLit);
-            }
-            return litEnd - litStart;
+            // (the slab's w >= 0 bound also rejects the mirror nappe)
+            return vec2(max(enter, s0), min(leave, s1));
+          }
+          // Light margin at ray parameter t: (blocker depth + bias) - point depth, metres
+          // along the light axis. >= 0 = the light reaches the point, < 0 = blocked.
+          // Points outside the shadow frustum count as reached (nothing can block them).
+          float lightMargin(vec3 b, vec3 rd, float t) {
+            vec3 q = b + t * rd;
+            float w = dot(q, uLightDir);
+            vec4 lc = uLightVP * vec4(uLightPos + q, 1.0);
+            if (lc.w <= NEAR) return 1.0;
+            vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
+            float occ = linZ(texture2D(uShadow, uv).r);
+            // slope bias for this point: tan(angle between the light axis and the ray from the light)
+            float tanT = min(sqrt(max(dot(q, q) - w * w, 0.0)) / w, MAX_SLOPE);
+            return occ + BIAS_CONST + BIAS_SLOPE * occ * tanT - w;
           }
           void main() {
             // (no distance discard here: the beam's far end is the exact axial
-            // slab w ≤ uDist below — a radial |toL| > uDist test wrongly cut away
+            // slab w <= uDist below - a radial |toL| > uDist test wrongly cut away
             // the base cap, i.e. the whole beam when looking down its axis)
-            vec3 toL = uLightPos - vWorld;
-            vec3 L = normalize(toL);
-            float coneDot = dot(-L, uLightDir);
-            float tanT = min(sqrt(max(1.0 - coneDot * coneDot, 0.0)) / coneDot, MAX_SLOPE);
-            vec4 lc = uLightVP * vec4(vWorld, 1.0);
-            vec2 uv = lc.xy / lc.w * 0.5 + 0.5;
-            float occ = linZ(texture2D(uShadow, uv).r);
-            // ── per-pixel THICKNESS → OPACITY ──
+            // per-pixel THICKNESS -> OPACITY
             // Cast the sight ray through the beam geometry: its chord inside the
-            // finite cone (lateral surface + axial slab 0 ≤ w ≤ uDist), clipped to
-            // where the light still reaches (w ≤ wMax, the shadow map's blocker
-            // depth for this ray — exact for rays parallel to the axis, a good
-            // estimate obliquely). The longer the lit chord, the more opaque.
+            // finite cone (lateral surface + axial slab 0 <= w <= uDist). The part of
+            // that chord the light actually reaches is found by marching the ray through
+            // the shadow map: at each step the blocker depth under THAT ray point is
+            // sampled (not the one under the fragment), so a ray straddling a shadow
+            // edge is cut where the blocker really begins/ends. The lit length is the
+            // sum over steps of (step length x lit fraction); the lit fraction of a step
+            // whose ends straddle the blocker is located by bisection on the
+            // light margin, so the length varies continuously - no pop.
             vec3 ro = cameraPosition;
             vec3 rd = normalize(vWorld - ro);
             vec3 b = ro - uLightPos;
             float da = dot(rd, uLightDir);
             float wb = dot(b, uLightDir);
-            float wMax = occ + BIAS_CONST + BIAS_SLOPE * occ * tanT;
-            // axial slab: w(t) = wb + t·da within [0, uDist], and t ≥ 0 (ahead of the eye)
+            // axial slab: w(t) = wb + t*da within [0, uDist], and t >= 0 (ahead of the eye)
             float s0, s1;
             if (abs(da) < 1e-6) {
               if (wb < 0.0 || wb > uDist) discard;
-              if (wb > wMax) discard;          // ray runs across the axis beyond the blocker
               s0 = 0.0; s1 = BIG;
             } else {
               float tw0 = -wb / da;
@@ -1878,14 +1882,42 @@ function updateBeamGlow() {
               s0 = max(min(tw0, tw1), 0.0);
               s1 = max(tw0, tw1);
             }
-            float chordLit = litChord(uBeamK, b, rd, da, wb, s0, s1, wMax);
+            vec2 outer = coneChord(uBeamK, b, rd, da, wb, s0, s1);
+            if (outer.y <= outer.x) discard;
+            // INNER BEAM DIAMETER: the inner cone shares the axis and slab and lies inside
+            // the outer cone, so its chord is a sub-interval of the outer one - same
+            // occlusion, and it shrinks smoothly to 0 at the core's silhouette (no hard
+            // band). It is denser haze, so the core reads brighter.
+            vec2 inner = uInnerBeamTan > 0.0 ? coneChord(uInnerBeamK, b, rd, da, wb, s0, s1) : vec2(0.0);
+            float dt = (outer.y - outer.x) / float(MARCH_STEPS);
+            float chordLit = 0.0, chordInner = 0.0;
+            float mA = lightMargin(b, rd, outer.x);
+            for (int i = 0; i < MARCH_STEPS; i++) {
+              float ta = outer.x + float(i) * dt;
+              float tb = ta + dt;
+              float mB = lightMargin(b, rd, tb);
+              // lit fraction of [ta, tb]. Both taps agree -> whole step. Taps straddle
+              // the blocker -> bisect for the lit/blocked boundary (the depth map can
+              // jump there, so margins are not interpolated): each halving halves the
+              // uncertainty, REFINE halvings leave dt/2^REFINE, below one shadow texel.
+              float f;
+              if (mA >= 0.0 && mB >= 0.0) f = 1.0;
+              else if (mA < 0.0 && mB < 0.0) f = 0.0;
+              else {
+                float lo = ta, hi = tb;
+                for (int j = 0; j < REFINE; j++) {
+                  float mid = 0.5 * (lo + hi);
+                  if ((lightMargin(b, rd, mid) >= 0.0) == (mA >= 0.0)) lo = mid; else hi = mid;
+                }
+                float edge = 0.5 * (lo + hi);   // t of the blocker boundary
+                f = (mA >= 0.0 ? edge - ta : tb - edge) / dt;
+              }
+              chordLit += f * dt;
+              chordInner += f * max(min(tb, inner.y) - max(ta, inner.x), 0.0);
+              mA = mB;
+            }
             if (chordLit <= 0.0) discard;
-            // INNER BEAM DIAMETER: the inner cone shares the axis, slab and lit clip,
-            // and lies inside the outer cone, so its chord is a sub-segment of the
-            // outer one — same occlusion, and it shrinks smoothly to 0 at the core's
-            // silhouette (no hard band). It is denser haze, so the core reads brighter.
-            float chordInner = uInnerBeamTan > 0.0 ? max(litChord(uInnerBeamK, b, rd, da, wb, s0, s1, wMax), 0.0) : 0.0;
-            // Beer–Lambert: opacity = 1 − exp(−density · chord). Density is scaled
+            // Beer-Lambert: opacity = 1 - exp(-density * chord). Density is scaled
             // to the beam length so a full-length chord (looking down the axis)
             // reads as a dense, near-solid core; a grazing slice near the
             // silhouette is almost clear. uOpacity (BEAM GLOW) is the overall strength
