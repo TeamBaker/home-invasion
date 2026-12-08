@@ -726,6 +726,8 @@ let flashlightOver = null;   // over-bright additive pass inside the light spot
 // Flashlight = one direct spotlight with a real shadow map (see js/flashlight.js for
 // cone / range / bias tuning). No raycasts, no bounce light.
 let lightCam = null;         // shadow camera = the flashlight
+let beamRT = null;           // shadow70: depth of ALL solid geometry, for the beam's coverage taps only
+let beamCasterScene = null;
 let shadowRT = null;         // depth-only shadow map
 let visRT = null;            // visibility render target (left eye)
 let visRT2 = null;           // visibility render target (right eye)
@@ -1514,6 +1516,16 @@ function createFlashlight() {
     depthTexture: new THREE.DepthTexture(res, res),
   });
   receiverMat.uniforms.uShadow.value = shadowRT.depthTexture;
+  beamRT = new THREE.WebGLRenderTarget(res, res, {
+    depthBuffer: true,
+    stencilBuffer: false,
+    generateMipmaps: false,
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthTexture: new THREE.DepthTexture(res, res),
+  });
+  beamCasterScene = new THREE.Scene();
+  beamCasterScene.matrixWorldAutoUpdate = false;
   lightCam = new THREE.PerspectiveCamera(shadowFov(FLASH), 1, FLASH.near, FLASH.range);
   casterScene = new THREE.Scene();
   casterScene.matrixWorldAutoUpdate = false;   // proxies carry copied world matrices
@@ -1741,10 +1753,11 @@ function updateBeamGlow() {
     
     // Shadow-bias constants, same source as the receiver shader (flashlight.js FLASH).
     const beamBiasSlope = (FLASH.biasSlopeTexels * (2 * Math.tan(((FLASH.coneAngle + FLASH.fovMargin) * Math.PI) / 360)) / FLASH.shadowRes).toExponential(6);
-    // SHADOW INSIDE THE GLOW (shadow69): a blocker never deletes beam. Each fragment's
+    // SHADOW INSIDE THE GLOW (shadow70): a blocker never deletes beam. Each fragment's
     // sight-ray chord is lit by beamLit(): 1 - (local blocked) x (fraction of the beam's
-    // cross-section blocked at that depth), both read from the flashlight's shadow map
-    // (the same map the receivers sample, so SHINE THRU FURNITURE etc. apply). Nested
+    // cross-section blocked at that depth), both read from beamRT (shadow70): a depth map of
+    // ALL solid shadow-casting geometry (walls, furniture, monster) that ignores SHINE THRU
+    // FURNITURE, which keeps governing surface lighting only. Nested
     // renders inside the XR frame are the known Quest corruption class, so no pre-pass.
     beamGlow = new THREE.Mesh(
       beamGeom,
@@ -1766,6 +1779,7 @@ function updateBeamGlow() {
           uInnerBeamTan: { value: scaledCone(50).tan },
           uInnerBeamK: { value: scaledCone(50).k },
           uFloorY: { value: 0 },
+          uBeamDepth: { value: beamRT.depthTexture },
         }),
         vertexShader: `
           varying vec3 vWorld;
@@ -1777,7 +1791,7 @@ function updateBeamGlow() {
           uniform vec3 uLightPos;
           uniform vec3 uLightDir;
           uniform mat4 uLightVP;
-          uniform sampler2D uShadow;
+          uniform sampler2D uBeamDepth;   // shadow70: depth of ALL solid geometry (ignores SHINE THRU)
           uniform float uDist;
           uniform float uFloorY;     // world height of the floor: the beam never exists below it
           uniform float uOpacity;
@@ -1800,7 +1814,7 @@ function updateBeamGlow() {
             float ndc = z * 2.0 - 1.0;
             return 2.0 * NEAR * RANGE / (RANGE + NEAR - ndc * (RANGE - NEAR));
           }
-          // ---- SHADOW INSIDE THE GLOW (shadow69) ----
+          // ---- SHADOW INSIDE THE GLOW (shadow70) ----
           // Shadow-frustum half-angle tangent: uv = 0.5 * tan(angle) / TAN_SHADOW + 0.5.
           const float TAN_SHADOW = ${Math.tan((shadowFov(FLASH) * Math.PI) / 360).toFixed(6)};
           // Penumbra radius in uv = the receivers' own PCF reach (pcfRadius taps x pcfSpacing texels).
@@ -1809,7 +1823,7 @@ function updateBeamGlow() {
           // 1 when the shadow map's blocker along this uv's light ray is nearer than depth w.
           // Bias as the receivers: constant + slope term, slope = tan of the ray's angle to the axis.
           float tapBlocked(vec2 uv, float w) {
-            float o = linZ(texture2D(uShadow, uv).r);
+            float o = linZ(texture2D(uBeamDepth, uv).r);
             float tn = min(length(uv - vec2(0.5)) * 2.0 * TAN_SHADOW, MAX_SLOPE);
             return w > o + BIAS_CONST + BIAS_SLOPE * o * tn ? 1.0 : 0.0;
           }
@@ -1899,7 +1913,7 @@ function updateBeamGlow() {
             vec3 b = ro - uLightPos;
             float da = dot(rd, uLightDir);
             float wb = dot(b, uLightDir);
-            float wMax = uDist;   // the beam is never clipped at a blocker: shadow69 DIMS it (beamLit) instead of deleting it
+            float wMax = uDist;   // the beam is never clipped at a blocker: shadow70 DIMS it (beamLit) instead of deleting it
             // axial slab: w(t) = wb + t*da within [0, uDist], and t >= 0 (ahead of the eye)
             float s0, s1;
             if (abs(da) < 1e-6) {
@@ -2097,7 +2111,8 @@ function _syncProxy(src) {
   if (!p) {
     const recv = new THREE.Mesh(src.geometry, receiverMat);
     const cast = new THREE.Mesh(src.geometry, casterMat);
-    for (const m of [recv, cast]) {
+    const bcast = new THREE.Mesh(src.geometry, casterMat);   // shadow70: beam-only caster, never THRU-hidden
+    for (const m of [recv, cast, bcast]) {
       m.matrixAutoUpdate = false;
       m.matrixWorldAutoUpdate = false;
       m.raycast = _noRaycast;
@@ -2105,18 +2120,21 @@ function _syncProxy(src) {
     recv.renderOrder = 1990;                 // before the darkness overlay (2000)
     spotGroup.add(recv);
     casterScene.add(cast);
-    p = { recv, cast, stamp: 0 };
+    beamCasterScene.add(bcast);
+    p = { recv, cast, bcast, stamp: 0 };
     lightProxies.set(src, p);
   }
-  if (p.recv.geometry !== src.geometry) p.recv.geometry = p.cast.geometry = src.geometry;
+  if (p.recv.geometry !== src.geometry) p.recv.geometry = p.cast.geometry = p.bcast.geometry = src.geometry;
   p.stamp = proxyStamp;
   p.recv.matrixWorld.copy(src.matrixWorld);
   p.cast.matrixWorld.copy(src.matrixWorld);
+  p.bcast.matrixWorld.copy(src.matrixWorld);
   // SHINE THRU FURNITURE: furniture still writes its stencil (its pixels lose
   // the darkness using the light of the surface behind them) but never CASTS
   // shadows and is hidden in the visibility pass.
   const recvOnly = flashThruFurniture && src.userData.__furn === true;
   p.recv.material = recvOnly ? receiverMatThru : (src.userData.__furn === true ? receiverMat : receiverMatStruct);
+  p.bcast.visible = _worldVisible(src);
   p.cast.visible = _worldVisible(src) && !recvOnly;   // casters: three culls them to the light frustum
   // Receivers outside the beam are NOT skipped: an unlit surface in front of a lit one
   // must still win the vis depth test (and write zero light) or the lit surface behind
@@ -2197,6 +2215,7 @@ function renderFlashlightShadow(r) {
     if (p.stamp === proxyStamp) continue;
     spotGroup.remove(p.recv);
     casterScene.remove(p.cast);
+    beamCasterScene.remove(p.bcast);
     lightProxies.delete(src);
   }
 
@@ -2209,6 +2228,10 @@ function renderFlashlightShadow(r) {
   r.setRenderTarget(shadowRT);
   r.clear(false, true, false);
   r.render(casterScene, lightCam);
+  // shadow70: second depth-only pass, same light camera, ALL solid geometry, for beamLit().
+  r.setRenderTarget(beamRT);
+  r.clear(false, true, false);
+  r.render(beamCasterScene, lightCam);
   r.setRenderTarget(prevTarget);
   r.autoClear = autoClear;
   r.xr.enabled = xrEnabled;
