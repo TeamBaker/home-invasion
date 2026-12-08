@@ -1760,8 +1760,8 @@ function updateBeamGlow() {
     // SHADOW INSIDE THE GLOW (shadow70): a blocker never deletes beam. Each fragment's
     // sight-ray chord is lit by beamLit(): 1 - (local blocked) x (fraction of the beam's
     // cross-section blocked at that depth), both read from beamRT (shadow70): a depth map of
-    // ALL solid shadow-casting geometry (walls, furniture, monster) that ignores SHINE THRU
-    // FURNITURE, which keeps governing surface lighting only. Nested
+    // solid shadow-casting geometry (walls, monster, and furniture unless SHINE THRU
+    // FURNITURE is ON -- shadow72: THRU lets the beam pass furniture too). Nested
     // renders inside the XR frame are the known Quest corruption class, so no pre-pass.
     beamGlow = new THREE.Mesh(
       beamGeom,
@@ -1796,7 +1796,7 @@ function updateBeamGlow() {
           uniform vec3 uLightPos;
           uniform vec3 uLightDir;
           uniform mat4 uLightVP;
-          uniform sampler2D uBeamDepth;   // shadow70: depth of ALL solid geometry (ignores SHINE THRU)
+          uniform sampler2D uBeamDepth;   // depth of walls + monster (+ furniture when SHINE THRU is OFF)
           uniform float uDist;
           uniform float uFloorY;     // world height of the floor: the beam never exists below it
           uniform float uOpacity;
@@ -2147,7 +2147,7 @@ function _syncProxy(src) {
   if (!p) {
     const recv = new THREE.Mesh(src.geometry, receiverMat);
     const cast = new THREE.Mesh(src.geometry, casterMat);
-    const bcast = new THREE.Mesh(src.geometry, casterMat);   // shadow70: beam-only caster, never THRU-hidden
+    const bcast = new THREE.Mesh(src.geometry, casterMat);   // beam-only caster (shadow72: THRU-hidden like cast)
     for (const m of [recv, cast, bcast]) {
       m.matrixAutoUpdate = false;
       m.matrixWorldAutoUpdate = false;
@@ -2170,7 +2170,7 @@ function _syncProxy(src) {
   // shadows and is hidden in the visibility pass.
   const recvOnly = flashThruFurniture && src.userData.__furn === true;
   p.recv.material = recvOnly ? receiverMatThru : (src.userData.__furn === true ? receiverMat : receiverMatStruct);
-  p.bcast.visible = _worldVisible(src);
+  p.bcast.visible = _worldVisible(src) && !recvOnly;   // shadow72: SHINE THRU ON lets the beam pass furniture too; walls + monster always dim it
   p.cast.visible = _worldVisible(src) && !recvOnly;   // casters: three culls them to the light frustum
   // Receivers outside the beam are NOT skipped: an unlit surface in front of a lit one
   // must still win the vis depth test (and write zero light) or the lit surface behind
@@ -2264,7 +2264,7 @@ function renderFlashlightShadow(r) {
   r.setRenderTarget(shadowRT);
   r.clear(false, true, false);
   r.render(casterScene, lightCam);
-  // shadow70: second depth-only pass, same light camera, ALL solid geometry, for beamLit().
+  // shadow70: second depth-only pass, same light camera, beam casters (furniture THRU-hidden, shadow72), for beamLit().
   r.setRenderTarget(beamRT);
   r.clear(false, true, false);
   r.render(beamCasterScene, lightCam);

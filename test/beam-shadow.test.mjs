@@ -1,4 +1,4 @@
-// Regression guard (v=shadow71): the flashlight beam is DIMMED inside a blocker's shadow,
+// Regression guard (v=shadow72): the flashlight beam is DIMMED inside a blocker's shadow,
 // never deleted. Source-level checks on the beam shader in js/main.js; the pixel-level
 // coverage measurement is documented in the commit message. Run: node --test test/
 import test from 'node:test';
@@ -21,10 +21,10 @@ test('beam shader source is pure ASCII (Quest drivers reject non-ASCII)', () => 
   assert.ok(!/[^\x00-\x7F]/.test(main.slice(main.lastIndexOf('fragmentShader: `', start), main.indexOf('}`,', end))));
 });
 
-test('beam coverage taps read the all-geometry depth map, independent of SHINE THRU (shadow70)', () => {
+test('beam coverage taps read the beam depth map; SHINE THRU hides furniture from it (shadow72)', () => {
   assert.ok(/texture2D\(uBeamDepth, uv\)/.test(shader), 'taps sample uBeamDepth');
   assert.ok(!/texture2D\(uShadow/.test(shader), 'taps must not sample the surface shadow map');
-  assert.ok(/p\.bcast\.visible = _worldVisible\(src\);/.test(main), 'beam caster visibility ignores recvOnly/THRU');
+  assert.ok(/p\.bcast\.visible = _worldVisible\(src\) && !recvOnly;/.test(main), 'SHINE THRU ON: furniture does not dim the beam; walls + monster always do');
   assert.ok(/r\.render\(beamCasterScene, lightCam\)/.test(main));
 });
 

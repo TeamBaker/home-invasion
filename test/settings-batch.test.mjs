@@ -69,7 +69,7 @@ test('FLASHLIGHT MODE persists (new key), restored at the end of boot; every fla
   }
 });
 
-test('version stamp is shadow71 everywhere in index.html', () => {
+test('version stamp is shadow72 everywhere in index.html', () => {
   const stamps = new Set(html.match(/v=shadow\d+/g));
-  assert.deepEqual([...stamps], ['v=shadow71']);
+  assert.deepEqual([...stamps], ['v=shadow72']);
 });
