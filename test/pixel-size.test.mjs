@@ -18,7 +18,7 @@ test('PIXEL SIZE: default 100% = stock (pass skipped), range/steps/persistence',
 
 test('PIXEL SIZE: row 18 is adjustable from both the keyboard and the stick', () => {
   assert.ok(main.includes("settingsCursor === 18) {\n        adjustPixelSize(e.code === 'ArrowRight' ? 1 : -1);"));
-  assert.ok(main.includes('settingsCursor === 18) {\n              adjustPixelSize(stickX > 0 ? 1 : -1);'));
+  assert.ok(main.includes('row === 18) {\n    adjustPixelSize(dir);'));
 });
 
 test('PIXEL SIZE: composite shader is ASCII, owns its uniforms, nearest-filtered target', () => {
@@ -45,42 +45,66 @@ test('PIXEL SIZE: one target, allocation-free per frame, UI panels stay on their
   assert.ok(main.includes('if (pixelBusy) return;'), 're-entry guard');
 });
 
-test('JOYSTICK FAST SCROLL: down repeats after a hold delay at SCROLL SPEED rows/s; default = shadow73 rate', () => {
+test('JOYSTICK FAST SCROLL (menu rows): down repeats after a hold delay at the shadow73 rate; no SCROLL SPEED row/key', () => {
   const num = (n) => +main.match(new RegExp(`const ${n} = ([0-9.]+)[;,]`))[1];
-  const last = num('SETTINGS_LAST_ROW'), delay = num('SCROLL_HOLD_DELAY_S'), def = num('SCROLL_SPEED_DEFAULT');
-  assert.ok(Math.abs(1 / def - 1.2 / 18) < 1e-12, 'default step interval identical to shadow73 (1.2 s over 18 rows)');
-  // Mirror of the readInput logic.
-  const run = (holdS, speed, dt = 1 / 72, end = last) => {
+  const last = num('SETTINGS_LAST_ROW'), delay = num('SCROLL_HOLD_DELAY_S'), full = num('SCROLL_FULL_PANEL_S');
+  assert.ok(main.includes('const SCROLL_REPEAT_S = SCROLL_FULL_PANEL_S / 18;'), 'shadow73 rate: 15 rows/s');
+  const rep = full / 18;
+  const run = (holdS, dt = 1 / 72) => {   // mirror of the readInput logic
     let cursor = 0, held = 0, acc = 0;
-    cursor = Math.min(end, cursor + 1);   // edge step on the first deflection
+    cursor = Math.min(last, cursor + 1);
     for (let t = 0; t < holdS; t += dt) {
       held += dt;
-      if (held >= delay) { acc += dt; const r = 1 / speed; while (acc >= r) { acc -= r; if (cursor < end) cursor++; } }
+      if (held >= delay) { acc += dt; while (acc >= rep) { acc -= rep; if (cursor < last) cursor++; } }
     }
     return cursor;
   };
-  assert.equal(run(0.1, def), 1, 'brief flick = exactly one row');
-  assert.equal(run(delay - 0.02, def), 1);
-  assert.equal(run(delay + last / def + 0.2, def), last, 'stops at the last row');
-  for (const sp of [5, 15, 30]) {   // rows advanced in 1 s of repeating scales with the value
-    const n = run(delay + 1.0, sp, 1 / 72, 1000) - 1;   // long list: measure the rate, not the clamp
-    assert.ok(Math.abs(n - sp) <= 1, `${sp} rows/s -> ${n} rows in 1 s`);
-  }
-  assert.ok(main.includes('const repeatS = 1 / scrollSpeed;'), 'live rate read from the row value');
+  assert.equal(run(0.1), 1, 'brief flick = exactly one row');
+  assert.equal(run(delay - 0.02), 1);
+  assert.equal(run(delay + last * rep + 0.2), last, 'stops at the last row');
   assert.ok(/settingsDownHeld = 0;\n\s+settingsDownAcc = 0;/.test(main), 'release resets immediately');
   assert.ok(/stickMoved && stickY > 0 &&/.test(main), 'DOWN only');
   assert.ok(main.includes("settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) :"), 'UP path untouched');
+  assert.ok(!/scrollSpeed|SCROLL SPEED|mrh-scroll-speed|SCROLL_SPEED|adjustScrollSpeed/i.test(main), 'SCROLL SPEED row/key/code fully gone');
 });
 
-test('FLICKER / SCROLL SPEED / PIXEL BLUR rows 19-21: keyboard + stick handlers, defaults, persisted', () => {
-  for (const [row, f, step] of [[19, 'adjustPixelFlicker', 1], [20, 'adjustScrollSpeed', 1], [21, 'adjustPixelBlur', 5]]) {
+test('VALUE FAST SCROLL: held left/right repeats the row step after the hold delay and accelerates', () => {
+  const num = (n) => +main.match(new RegExp(`${n} = ([0-9.]+)[;,]`))[1];
+  const delay = num('SCROLL_HOLD_DELAY_S'), start = num('VALUE_RATE_START'), max = num('VALUE_RATE_MAX'), ramp = num('VALUE_RAMP_S');
+  const rate = (t) => start + (max - start) * Math.min(1, t / ramp);
+  assert.ok(main.includes('function valueRepeatRate(t) {\n  return VALUE_RATE_START + (VALUE_RATE_MAX - VALUE_RATE_START) * Math.min(1, t / VALUE_RAMP_S);'));
+  const run = (holdS, dt = 1 / 72) => {   // mirror of the readInput side logic; returns value steps INCLUDING the edge step
+    let steps = 1, held = 0, acc = 0;
+    for (let t = 0; t < holdS; t += dt) {
+      held += dt;
+      if (held >= delay) { acc += dt * rate(held - delay); while (acc >= 1) { acc -= 1; steps++; } }
+    }
+    return steps;
+  };
+  assert.equal(run(0.1), 1, 'flick = exactly one value step');
+  assert.equal(run(delay - 0.02), 1);
+  const s1 = run(delay + 1) - run(delay), s2 = run(delay + 4) - run(delay + 3);
+  assert.ok(s2 > 2 * s1, `held rate accelerates (first second ${s1} steps, 4th second ${s2})`);
+  assert.ok(Math.abs(s2 - max) <= 2, 'tops out at VALUE_RATE_MAX');
+  assert.ok(/adjustSettingValue\(settingsCursor, sideDir\)/.test(main) && /else return false;/.test(main), 'repeat calls the row handler; non-value rows return false');
+  assert.ok(/settingsSideHeld = 0;\n\s+settingsSideAcc = 0;/.test(main), 'release / direction change resets');
+});
+
+test('FLICKER / PIXEL BLUR / EDGE BLUR rows 19-21: keyboard + stick handlers, defaults, persisted', () => {
+  for (const [row, f, step] of [[19, 'adjustPixelFlicker', 1], [20, 'adjustPixelBlur', 5], [21, 'adjustEdgeBlur', 5]]) {
     assert.ok(main.includes(`settingsCursor === ${row}) {\n        ${f}(e.code === 'ArrowRight' ? ${step} : -${step});`), row + ' keyboard');
-    assert.ok(main.includes(`settingsCursor === ${row}) {\n              ${f}(stickX > 0 ? ${step} : -${step});`), row + ' stick');
+    const arg = step === 1 ? 'dir' : `dir * ${step}`;
+    assert.ok(main.includes(`row === ${row}) {\n    ${f}(${arg});`), row + ' stick / held repeat');
   }
   assert.ok(/let pixelFlicker = _storedFlicker === null \? 15 :/.test(main), 'flicker on by default (slight)');
-  assert.ok(/let pixelBlur = _storedPixBlur === null \? 0 :/.test(main), 'blur off by default');
-  assert.ok(main.includes("'FLICKER: ' + pixelFlicker + '%', y: 1162") && main.includes("'SCROLL SPEED: ' + scrollSpeed + ' ROWS/S', y: 1220") && main.includes("'PIXEL BLUR: ' + pixelBlur + '%', y: 1278"));
+  assert.ok(/let pixelBlur = _storedPixBlur === null \? 0 :/.test(main), 'pixel blur off by default');
+  assert.ok(/let edgeBlur = _storedEdgeBlur === null \? 0 :/.test(main) && main.includes("'mrh-edge-blur'"), 'edge blur off by default, persisted');
+  assert.ok(main.includes("'FLICKER: ' + pixelFlicker + '%', y: 1162") && main.includes("'PIXEL BLUR: ' + pixelBlur + '%', y: 1220") && main.includes("'EDGE BLUR: ' + edgeBlur + '%', y: 1278"));
   const frag = main.match(/const PIXEL_FRAG = `([\s\S]*?)`;/)[1];
-  for (const u of ['uFlicker', 'uBlur', 'uSeed', 'uTexSize', 'uRect']) assert.ok(frag.includes('uniform ') && new RegExp(`uniform \\w+ ${u};`).test(frag), u + ' declared in the shader template');
-  assert.ok(/if \(uBlur <= 0\.0\)/.test(frag) && /uFlicker > 0\.0 \? flick\(t, c\) : t/.test(frag), 'zero settings = plain copy');
+  for (const u of ['uFlicker', 'uBlur', 'uEdge', 'uSeed', 'uTexSize', 'uRect']) assert.ok(new RegExp(`uniform \\w+ ${u};`).test(frag), u + ' declared in the shader template');
+  assert.ok(/uniform sampler2D uMask;/.test(frag));
+  assert.ok(/if \(uBlur <= 0\.0 && uEdge <= 0\.0\)/.test(frag) && /flick\(texture2D\(uTex, vUv\), c\)/.test(frag), 'zero settings = plain copy');
+  assert.ok(/float d = uFlicker \* cellNoise\(c\) \* isObj\(c\);/.test(frag), 'flicker is multiplied by the object mask');
+  for (const name of ['PIXEL_MASK_VERT', 'PIXEL_MASK_FRAG']) assert.ok(/^[\x00-\x7F]*$/.test(main.match(new RegExp(`const ${name} = \`([\\s\\S]*?)\`;`))[1]), name + ' ASCII');
+  assert.ok(main.includes('if (pixelFlicker > 0 || edgeBlur > 0) renderPixelMask('), 'mask pass skipped when nothing reads it');
 });

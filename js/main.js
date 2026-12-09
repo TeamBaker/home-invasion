@@ -664,9 +664,9 @@ addEventListener('keydown', (e) => {
       } else if (settingsCursor === 19) {
         adjustPixelFlicker(e.code === 'ArrowRight' ? 1 : -1);
       } else if (settingsCursor === 20) {
-        adjustScrollSpeed(e.code === 'ArrowRight' ? 1 : -1);
-      } else if (settingsCursor === 21) {
         adjustPixelBlur(e.code === 'ArrowRight' ? 5 : -5);
+      } else if (settingsCursor === 21) {
+        adjustEdgeBlur(e.code === 'ArrowRight' ? 5 : -5);
       }
       return;
     }
@@ -811,23 +811,32 @@ const PIXEL_VERT = `
     gl_Position = vec4(position.xy, 0.0, 1.0);   // clip-space quad: fills the whole viewport (= one eye)
   }
 `;
-// FLICKER + PIXEL BLUR live in this same composite pass (no extra full-screen pass): both work on
-// game-pixel CELLS, i.e. texels of the low-res target, so they follow the PIXEL SIZE grid.
-//   FLICKER f (0..1): every cell gets its own random black layer of opacity f * n, n in [0,1)
-//     re-rolled each frame (uSeed). Composited "black over" the premultiplied cell, so it also
-//     dims passthrough seen through transparent cells: rgb * (1 - d), a + d * (1 - a).
+// FLICKER, PIXEL BLUR and EDGE BLUR live in this same composite pass (no extra full-screen pass): all
+// three work on game-pixel CELLS, i.e. texels of the low-res target, so they follow the PIXEL SIZE grid.
+// OBJECT MASK (uMask): a second low-res target, same size, drawn by renderPixelMask: r = 1 on cells
+// whose nearest solid surface is a 3D OBJECT (furniture-class occluder or the monster), 0 on WORLD cells
+// (walls, floor, ceiling, nothing). FLICKER and EDGE BLUR read it; PIXEL BLUR does not.
+//   FLICKER f (0..1): every OBJECT cell gets its own random black layer of opacity f * n, n in [0,1)
+//     re-rolled each frame (uSeed); world cells are never touched. Composited "black over" the
+//     premultiplied cell, so it also dims passthrough seen through transparent cells: rgb * (1 - d),
+//     a + d * (1 - a).
 //   PIXEL BLUR b (cells, 0..2): the output is a box filter b cells wide (per axis) over the cell
-//     colours, centred on this fragment. b < 1 only softens the seams between cells; b = 2 also
-//     pulls each cell's interior toward its neighbours (object <-> world and object <-> itself).
-//     Per axis the box covers at most cells c-1, c, c+1, with exact overlap weights. Taps are
-//     clamped to this eye's rectangle so the two eyes never bleed into each other.
-//   f = 0 and b = 0: the plain nearest copy, bit-identical to the PIXEL SIZE-only pass.
+//     colours, centred on this fragment (all cells, object or world). Per axis the box covers at most
+//     cells c-1, c, c+1, with exact overlap weights.
+//   EDGE BLUR e (cells, 0..2): the same box, but only taps whose class (object / world) differs from
+//     this cell's own contribute; same-class taps count as the cell itself. So colour mixes across the
+//     object <-> world seam only, while transitions between cells of one class stay hard.
+//   Both blurs together: per tap the larger of the two weights, the cell keeps the remainder.
+//   Taps are clamped to this eye's rectangle so the two eyes never bleed into each other.
+//   f = 0, b = 0 and e = 0: the plain nearest copy, bit-identical to the PIXEL SIZE-only pass.
 const PIXEL_FRAG = `
   uniform sampler2D uTex;        // low-res world, NearestFilter: hard block edges
+  uniform sampler2D uMask;       // low-res object mask, same size: r = 1 object cell, 0 world cell
   uniform vec4 uRect;            // this eye's rectangle inside the low-res target (uv)
   uniform vec2 uTexSize;         // low-res target size in cells
-  uniform float uFlicker;        // max black opacity per cell, 0..1
-  uniform float uBlur;           // box width in cells, 0..2
+  uniform float uFlicker;        // max black opacity per object cell, 0..1
+  uniform float uBlur;           // pixel-blur box width in cells, 0..2
+  uniform float uEdge;           // edge-blur box width in cells, 0..2
   uniform float uSeed;           // per-frame flicker seed
   varying vec2 vUv;
   float cellNoise(vec2 c) {      // hash of (cell, frame) -> [0,1)
@@ -835,45 +844,65 @@ const PIXEL_FRAG = `
     p += dot(p, p.zyx + 31.32);
     return fract((p.x + p.y) * p.z);
   }
-  vec4 flick(vec4 t, vec2 c) {
-    float d = uFlicker * cellNoise(c);
+  float isObj(vec2 q) {          // 1.0 when cell q shows a 3D object, 0.0 for world
+    return step(0.5, texture2D(uMask, (q + 0.5) / uTexSize).r);
+  }
+  vec4 flick(vec4 t, vec2 c) {   // black layer over OBJECT cells only
+    if (uFlicker <= 0.0) return t;
+    float d = uFlicker * cellNoise(c) * isObj(c);
     return vec4(t.rgb * (1.0 - d), t.a + d * (1.0 - t.a));
+  }
+  vec3 kern(float f, float w) {  // overlap of a w-wide box centred at offset f in the cell with cells c-1, c, c+1 (sums to 1)
+    if (w <= 0.0) return vec3(0.0, 1.0, 0.0);
+    float h = 0.5 * w;
+    return vec3(max(0.0, h - f), min(f + h, 1.0) - max(f - h, 0.0), max(0.0, f + h - 1.0)) / w;
   }
   void main() {
     vec2 p = vUv * uTexSize;     // position in cell units
     vec2 c = floor(p);           // this fragment's cell
-    if (uBlur <= 0.0) {
-      vec4 t = texture2D(uTex, vUv);   // already display-encoded by the world pass: copied as is
-      gl_FragColor = uFlicker > 0.0 ? flick(t, c) : t;
+    if (uBlur <= 0.0 && uEdge <= 0.0) {
+      gl_FragColor = flick(texture2D(uTex, vUv), c);   // already display-encoded by the world pass: copied as is
       return;
     }
     vec2 f = p - c;
-    float h = 0.5 * uBlur;
-    vec3 wx = vec3(max(0.0, h - f.x), min(f.x + h, 1.0) - max(f.x - h, 0.0), max(0.0, f.x + h - 1.0)) / uBlur;
-    vec3 wy = vec3(max(0.0, h - f.y), min(f.y + h, 1.0) - max(f.y - h, 0.0), max(0.0, f.y + h - 1.0)) / uBlur;
+    vec3 bx = kern(f.x, uBlur);
+    vec3 by = kern(f.y, uBlur);
+    vec3 ex = kern(f.x, uEdge);
+    vec3 ey = kern(f.y, uEdge);
     vec2 lo = floor(uRect.xy * uTexSize + 0.5);
     vec2 hi = floor((uRect.xy + uRect.zw) * uTexSize + 0.5) - 1.0;
+    float mc = uEdge > 0.0 ? isObj(c) : 0.0;
     vec4 acc = vec4(0.0);
+    float used = 0.0;
     for (int j = 0; j < 3; j++) {
       for (int i = 0; i < 3; i++) {
+        if (i == 1 && j == 1) continue;
         vec2 q = clamp(c + vec2(float(i) - 1.0, float(j) - 1.0), lo, hi);
-        acc += wx[i] * wy[j] * flick(texture2D(uTex, (q + 0.5) / uTexSize), q);
+        float w = bx[i] * by[j];
+        if (uEdge > 0.0 && isObj(q) != mc) w = max(w, ex[i] * ey[j]);
+        if (w > 0.0) {
+          acc += w * flick(texture2D(uTex, (q + 0.5) / uTexSize), q);
+          used += w;
+        }
       }
     }
+    acc += (1.0 - used) * flick(texture2D(uTex, (c + 0.5) / uTexSize), c);
     gl_FragColor = acc;
   }
 `;
 
-// FLICKER (row 19): max per-cell black flicker, %. PIXEL BLUR (row 21): % of the widest blur
-// (100% = a 2-cell box). Both only exist inside the pixel pass, i.e. while PIXEL SIZE < 100%.
+// FLICKER (row 19): max per-OBJECT-cell black flicker, %. PIXEL BLUR (row 20) / EDGE BLUR (row 21): % of
+// the widest blur (100% = a 2-cell box). All three only exist inside the pixel pass, i.e. while PIXEL SIZE < 100%.
 const _storedFlicker = localStorage.getItem('mrh-pixel-flicker');
 let pixelFlicker = _storedFlicker === null ? 15 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
 const _storedPixBlur = localStorage.getItem('mrh-pixel-blur');
 let pixelBlur = _storedPixBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
+const _storedEdgeBlur = localStorage.getItem('mrh-edge-blur');
+let edgeBlur = _storedEdgeBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedEdgeBlur) || 0));
 let pixelSeed = 0;           // flicker frame counter (wraps; keeps the hash input small)
 const pixelUniforms = {      // shared by the three composite quads (only uRect is per quad)
-  uTex: { value: null }, uTexSize: { value: new THREE.Vector2(1, 1) },
-  uFlicker: { value: 0 }, uBlur: { value: 0 }, uSeed: { value: 0 },
+  uTex: { value: null }, uMask: { value: null }, uTexSize: { value: new THREE.Vector2(1, 1) },
+  uFlicker: { value: 0 }, uBlur: { value: 0 }, uEdge: { value: 0 }, uSeed: { value: 0 },
 };
 
 function adjustPixelFlicker(dir) {
@@ -888,10 +917,75 @@ function adjustPixelBlur(dir) {
   updateSettingsPanel();
 }
 
+function adjustEdgeBlur(dir) {
+  edgeBlur = Math.max(0, Math.min(100, edgeBlur + dir));
+  localStorage.setItem('mrh-edge-blur', String(edgeBlur));
+  updateSettingsPanel();
+}
+
 function adjustPixelSize(dir) {
   pixelSize = Math.max(PIXEL_MIN_PCT, Math.min(100, pixelSize + dir));
   localStorage.setItem('mrh-pixel-size', String(pixelSize));
   updateSettingsPanel();   // the loop reads pixelSize every frame: live
+}
+
+// OBJECT MASK pass (only while FLICKER or EDGE BLUR > 0): the room's occluder meshes (walls, planes,
+// scene-mesh pieces) plus the monster are mirrored into a tiny scene (same geometry, cached world
+// matrices, like the flashlight casters) and drawn depth-tested with flat colour into the low-res
+// mask target: 1 for an OBJECT (furniture-class per _isFurn, the exact classification the beam /
+// SHINE THRU systems use, or any monster mesh), 0 for world surfaces. Walls occlude objects behind
+// them; cells nothing draws on stay 0 (world). Independent of FLASHLIGHT MODE. Cost: one extra,
+// low-resolution, colour-flat draw of the occluder set per eye (no lighting, no stencil).
+const PIXEL_MASK_VERT = `
+  void main() {
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+const PIXEL_MASK_FRAG = `
+  uniform float uObj;
+  void main() {
+    gl_FragColor = vec4(uObj, 0.0, 0.0, 1.0);
+  }
+`;
+let pixelMaskRT = null, pixelMaskScene = null, pixelMaskWorldMat = null, pixelMaskObjMat = null;
+const pixelMaskProxies = new Map();   // source mesh -> mask proxy mesh
+let pixelMaskStamp = 0;
+const _maskClearColor = new THREE.Color();
+function _maskSync(src, isObj) {
+  if (!src.isMesh || !src.geometry) return;
+  let m = pixelMaskProxies.get(src);
+  if (!m) {
+    m = new THREE.Mesh(src.geometry, pixelMaskWorldMat);
+    m.matrixAutoUpdate = false;
+    m.matrixWorldAutoUpdate = false;
+    m.raycast = _noRaycast;
+    pixelMaskScene.add(m);
+    pixelMaskProxies.set(src, m);
+  }
+  if (m.geometry !== src.geometry) m.geometry = src.geometry;
+  m.userData.stamp = pixelMaskStamp;
+  m.matrixWorld.copy(src.matrixWorld);
+  m.material = isObj ? pixelMaskObjMat : pixelMaskWorldMat;
+  m.visible = _worldVisible(src);
+}
+const _maskSyncRoom = (src) => _maskSync(src, _isFurn(src));
+const _maskSyncMonster = (src) => _maskSync(src, true);
+const _maskSweep = (m, src) => {
+  if (m.userData.stamp === pixelMaskStamp) return;
+  pixelMaskScene.remove(m);
+  pixelMaskProxies.delete(src);
+};
+function renderPixelMask(r, cam) {
+  pixelMaskStamp++;
+  if (room.occluderGroup) room.occluderGroup.traverse(_maskSyncRoom);
+  if (monsterOn && monster.root) monster.root.traverse(_maskSyncMonster);
+  pixelMaskProxies.forEach(_maskSweep);
+  r.setRenderTarget(pixelMaskRT);
+  r.getClearColor(_maskClearColor);
+  const clearAlpha = r.getClearAlpha();
+  r.setClearColor(0x000000, 0);
+  r.render(pixelMaskScene, cam);
+  r.setClearColor(_maskClearColor, clearAlpha);
 }
 
 function createPixelPass() {
@@ -906,6 +1000,18 @@ function createPixelPass() {
   pixelRT.texture.colorSpace = THREE.SRGBColorSpace;
   pixelRT.isXRRenderTarget = true;
   pixelUniforms.uTex.value = pixelRT.texture;
+  pixelMaskRT = new THREE.WebGLRenderTarget(1, 1, {
+    depthBuffer: true, stencilBuffer: false, samples: 0, generateMipmaps: false,
+    minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+  });
+  pixelUniforms.uMask.value = pixelMaskRT.texture;
+  pixelMaskScene = new THREE.Scene();
+  pixelMaskScene.matrixWorldAutoUpdate = false;   // proxies carry copied world matrices
+  const maskMat = (v) => new THREE.ShaderMaterial({
+    uniforms: { uObj: { value: v } }, vertexShader: PIXEL_MASK_VERT, fragmentShader: PIXEL_MASK_FRAG, side: THREE.DoubleSide,
+  });
+  pixelMaskWorldMat = maskMat(0);
+  pixelMaskObjMat = maskMat(1);
 
   for (let i = 0; i < 2; i++) {
     pixelEyes[i] = new THREE.PerspectiveCamera();
@@ -921,8 +1027,8 @@ function createPixelPass() {
   const layers = [LAYER_PIX_DESK, LAYER_PIX_EYE_L, LAYER_PIX_EYE_R];
   for (let i = 0; i < 3; i++) {
     const q = new THREE.Mesh(geo, new THREE.ShaderMaterial({
-      uniforms: { uTex: pixelUniforms.uTex, uRect: { value: new THREE.Vector4(0, 0, 1, 1) }, uTexSize: pixelUniforms.uTexSize,
-        uFlicker: pixelUniforms.uFlicker, uBlur: pixelUniforms.uBlur, uSeed: pixelUniforms.uSeed },
+      uniforms: { uTex: pixelUniforms.uTex, uMask: pixelUniforms.uMask, uRect: { value: new THREE.Vector4(0, 0, 1, 1) }, uTexSize: pixelUniforms.uTexSize,
+        uFlicker: pixelUniforms.uFlicker, uBlur: pixelUniforms.uBlur, uEdge: pixelUniforms.uEdge, uSeed: pixelUniforms.uSeed },
       vertexShader: PIXEL_VERT,
       fragmentShader: PIXEL_FRAG,
       depthTest: false, depthWrite: false, blending: THREE.NoBlending,
@@ -966,10 +1072,11 @@ function preparePixelTarget(r) {
   pixelW = Math.max(2, Math.round(bw * s));
   if (xr) pixelW = 2 * Math.round(pixelW / 2);   // two equal eye halves (the shaders split at W/2)
   pixelH = Math.max(1, Math.round(bh * s));
-  if (pixelRT.width !== pixelW || pixelRT.height !== pixelH) pixelRT.setSize(pixelW, pixelH);
+  if (pixelRT.width !== pixelW || pixelRT.height !== pixelH) { pixelRT.setSize(pixelW, pixelH); pixelMaskRT.setSize(pixelW, pixelH); }
   pixelUniforms.uTexSize.value.set(pixelW, pixelH);
   pixelUniforms.uFlicker.value = pixelFlicker / 100;
   pixelUniforms.uBlur.value = 2 * pixelBlur / 100;
+  pixelUniforms.uEdge.value = 2 * edgeBlur / 100;
   pixelSeed = (pixelSeed + 1) % 1024;
   pixelUniforms.uSeed.value = pixelSeed;
   if (!xr) return;
@@ -1011,6 +1118,7 @@ function renderPixelWorld(r) {
   scene.matrixWorldAutoUpdate = false;   // the outer render just refreshed every world matrix
   r.render(scene, xr ? pixelCam : camera);
   scene.matrixWorldAutoUpdate = true;
+  if (pixelFlicker > 0 || edgeBlur > 0) renderPixelMask(r, xr ? pixelCam : camera);   // object cells for FLICKER / EDGE BLUR
   r.setRenderTarget(prevTarget);
   r.xr.enabled = xrEnabled;
   camera.layers.mask = MASK_PIXEL_FINAL;
@@ -1033,23 +1141,22 @@ let settingsPanelOpen = false;
 let settingsCursor = 0;
 const SETTINGS_LAST_ROW = 21;                     // rows 0..21 (22 rows)
 const SETTINGS_H = 1338;                          // canvas px: 1164 + three 58 px rows (last row y = 60 + 58 * 21 = 1278; its box ends 1304, card edge 1330)
-// Joystick fast scroll timing. While held, the cursor auto-repeats at scrollSpeed rows per second
-// (SCROLL SPEED, row 20), i.e. one step every 1 / scrollSpeed s. SCROLL_HOLD_DELAY_S is the longest
-// a deliberate single-row flick lasts (typical flick < 0.25 s) before it counts as "held" and starts
-// repeating. Default SCROLL_SPEED_DEFAULT = 18 rows / 1.2 s = 15 rows/s: exactly the shadow73 rate.
-const SCROLL_SPEED_DEFAULT = 15;
-const SCROLL_SPEED_MIN = 2, SCROLL_SPEED_MAX = 40;
+// Joystick fast scroll timing (shadow73 menu behaviour, unchanged). Crossing the whole list while held
+// takes SCROLL_FULL_PANEL_S, so one step every SCROLL_REPEAT_S (= 15 rows/s, the rate shadow73 shipped
+// with its 19 rows; kept as a rate so adding rows does not speed it up). SCROLL_HOLD_DELAY_S is the
+// longest a deliberate single-row flick lasts (typical flick < 0.25 s) before it counts as "held".
+const SCROLL_FULL_PANEL_S = 1.2;
+const SCROLL_REPEAT_S = SCROLL_FULL_PANEL_S / 18;
 const SCROLL_HOLD_DELAY_S = 0.3;
-const _storedScroll = localStorage.getItem('mrh-scroll-speed');
-let scrollSpeed = _storedScroll === null ? SCROLL_SPEED_DEFAULT
-  : Math.max(SCROLL_SPEED_MIN, Math.min(SCROLL_SPEED_MAX, Math.round(+_storedScroll) || SCROLL_SPEED_DEFAULT));
-function adjustScrollSpeed(dir) {
-  scrollSpeed = Math.max(SCROLL_SPEED_MIN, Math.min(SCROLL_SPEED_MAX, scrollSpeed + dir));
-  localStorage.setItem('mrh-scroll-speed', String(scrollSpeed));
-  updateSettingsPanel();   // readInput reads scrollSpeed every frame: live
-}
+// The same hold-to-fast-scroll applies to VALUES: stick held LEFT/RIGHT on a numeric row repeats that
+// row's own step (1 or 5 units) after SCROLL_HOLD_DELAY_S, and ACCELERATES the longer it is held:
+// VALUE_RATE_START steps/s at the end of the delay, ramping linearly to VALUE_RATE_MAX over VALUE_RAMP_S.
+const VALUE_RATE_START = 6, VALUE_RATE_MAX = 40, VALUE_RAMP_S = 2.0;
 let settingsDownHeld = 0;      // seconds the stick has been held DOWN
 let settingsDownAcc = 0;       // time banked toward the next auto-repeat step
+let settingsSideHeld = 0;      // seconds the stick has been held LEFT/RIGHT on the current row
+let settingsSideAcc = 0;       // value steps banked toward the next auto-repeat step
+let settingsSideDir = 0;       // direction of that hold (+1 right, -1 left)
 let settingsPanel = null;      // camera-attached canvas quad (XR-visible)
 let settingsCanvas = null;
 let settingsCtx = null;
@@ -1102,6 +1209,79 @@ addEventListener('mousemove', (e) => {
   dolly.rotation.y -= e.movementX * 0.0025;
   camera.rotation.x = clamp(camera.rotation.x - e.movementY * 0.0025, -1.3, 1.3);
 });
+
+// One value step on a numeric settings row (dir = +1 right / -1 left). Used by the stick's edge step
+// AND by its held auto-repeat (value fast-scroll, readInput). Returns false on rows with no value
+// (toggles / actions), so holding left/right there does nothing.
+function adjustSettingValue(row, dir) {
+  if (row === 1) {
+    roomBrightness = Math.max(0, Math.min(100, roomBrightness + dir));
+    localStorage.setItem('mrh-room-brightness', String(roomBrightness));
+    applyDarknessLevels();
+    updateSettingsPanel();
+  } else if (row === 2) {
+    maskStrength = Math.max(0, Math.min(100, maskStrength + dir * 5));
+    localStorage.setItem('mrh-mask-strength', String(maskStrength));
+    applyDarknessLevels();
+    updateSettingsPanel();
+  } else if (row === 3) {
+    flashFalloffFt = Math.max(1, Math.min(39, flashFalloffFt + dir));
+    localStorage.setItem('mrh-flash-dist', String(flashFalloffFt));
+    updateSettingsPanel();
+  } else if (row === 4) {
+    flashFade = Math.max(0, Math.min(100, flashFade + dir * 5));
+    localStorage.setItem('mrh-flash-fade', String(flashFade));
+    updateSettingsPanel();
+  } else if (row === 7) {
+    beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + dir));
+    localStorage.setItem('mrh-beam-glow', String(beamGlowLevel));
+    updateBeamGlow();
+    updateSettingsPanel();
+  } else if (row === 8) {
+    flashOver = Math.max(0, Math.min(100, flashOver + dir * 5));
+    localStorage.setItem('mrh-flash-over2', String(flashOver));
+    if (flashlightOver) {
+      flashlightOver.visible = flashlightMode && flashOver > 0;
+    }
+    updateSettingsPanel();
+  } else if (row === 9) {
+    lightBlur = Math.max(0, Math.min(20, lightBlur + dir));
+    localStorage.setItem('mrh-light-blur', String(lightBlur));
+    updateSettingsPanel();
+  } else if (row === 12) {
+    beamDiameter = Math.max(0, Math.min(100, beamDiameter + dir * 5));
+    localStorage.setItem('mrh-beam-diam', String(beamDiameter));
+    updateBeamGlow();
+    updateSettingsPanel();
+  } else if (row === 13) {
+    lightDiameter = Math.max(0, Math.min(100, lightDiameter + dir * 5));
+    localStorage.setItem('mrh-light-diam', String(lightDiameter));
+    updateSettingsPanel();
+  } else if (row === 14) {
+    innerBeamDiameter = Math.max(0, Math.min(100, innerBeamDiameter + dir * 5));
+    localStorage.setItem('mrh-inner-beam-diam', String(innerBeamDiameter));
+    updateBeamGlow();
+    updateSettingsPanel();
+  } else if (row === 15) {
+    innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + dir * 5));
+    localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
+    updateSettingsPanel();
+  } else if (row === 18) {
+    adjustPixelSize(dir);
+  } else if (row === 19) {
+    adjustPixelFlicker(dir);
+  } else if (row === 20) {
+    adjustPixelBlur(dir * 5);
+  } else if (row === 21) {
+    adjustEdgeBlur(dir * 5);
+  } else return false;
+  return true;
+}
+
+// Held-value repeat rate (steps/s) after `t` seconds of repeating: VALUE_RATE_START ramping linearly to VALUE_RATE_MAX.
+function valueRepeatRate(t) {
+  return VALUE_RATE_START + (VALUE_RATE_MAX - VALUE_RATE_START) * Math.min(1, t / VALUE_RAMP_S);
+}
 
 const input = { moveX: 0, moveY: 0, turnX: 0 };
 let debugBtnWasDown = false;
@@ -1156,66 +1336,8 @@ function readInput(dt) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
               settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(SETTINGS_LAST_ROW, settingsCursor + 1);
               updateSettingsPanel();
-            } else if (settingsCursor === 1) {
-              roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
-              localStorage.setItem('mrh-room-brightness', String(roomBrightness));
-              applyDarknessLevels();
-              updateSettingsPanel();
-            } else if (settingsCursor === 2) {
-              maskStrength = Math.max(0, Math.min(100, maskStrength + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-mask-strength', String(maskStrength));
-              applyDarknessLevels();
-              updateSettingsPanel();
-            } else if (settingsCursor === 3) {
-              flashFalloffFt = Math.max(1, Math.min(39, flashFalloffFt + (stickX > 0 ? 1 : -1)));
-              localStorage.setItem('mrh-flash-dist', String(flashFalloffFt));
-              updateSettingsPanel();
-            } else if (settingsCursor === 4) {
-              flashFade = Math.max(0, Math.min(100, flashFade + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-flash-fade', String(flashFade));
-              updateSettingsPanel();
-            } else if (settingsCursor === 7) {
-              beamGlowLevel = Math.max(0, Math.min(100, beamGlowLevel + (stickX > 0 ? 1 : -1)));
-              localStorage.setItem('mrh-beam-glow', String(beamGlowLevel));
-              updateBeamGlow();
-              updateSettingsPanel();
-            } else if (settingsCursor === 8) {
-              flashOver = Math.max(0, Math.min(100, flashOver + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-flash-over2', String(flashOver));
-              if (flashlightOver) {
-                flashlightOver.visible = flashlightMode && flashOver > 0;
-              }
-              updateSettingsPanel();
-            } else if (settingsCursor === 9) {
-              lightBlur = Math.max(0, Math.min(20, lightBlur + (stickX > 0 ? 1 : -1)));
-              localStorage.setItem('mrh-light-blur', String(lightBlur));
-              updateSettingsPanel();
-            } else if (settingsCursor === 12) {
-              beamDiameter = Math.max(0, Math.min(100, beamDiameter + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-beam-diam', String(beamDiameter));
-              updateBeamGlow();
-              updateSettingsPanel();
-            } else if (settingsCursor === 13) {
-              lightDiameter = Math.max(0, Math.min(100, lightDiameter + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-light-diam', String(lightDiameter));
-              updateSettingsPanel();
-            } else if (settingsCursor === 14) {
-              innerBeamDiameter = Math.max(0, Math.min(100, innerBeamDiameter + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-inner-beam-diam', String(innerBeamDiameter));
-              updateBeamGlow();
-              updateSettingsPanel();
-            } else if (settingsCursor === 15) {
-              innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + (stickX > 0 ? 5 : -5)));
-              localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
-              updateSettingsPanel();
-            } else if (settingsCursor === 18) {
-              adjustPixelSize(stickX > 0 ? 1 : -1);
-            } else if (settingsCursor === 19) {
-              adjustPixelFlicker(stickX > 0 ? 1 : -1);
-            } else if (settingsCursor === 20) {
-              adjustScrollSpeed(stickX > 0 ? 1 : -1);
-            } else if (settingsCursor === 21) {
-              adjustPixelBlur(stickX > 0 ? 5 : -5);
+            } else {
+              adjustSettingValue(settingsCursor, stickX > 0 ? 1 : -1);   // one value step on the edge, as before
             }
             settingsStickWasZero = false;
           } else if (!stickMoved) {
@@ -1224,16 +1346,15 @@ function readInput(dt) {
 
           // JOYSTICK FAST SCROLL (DOWN only; UP is unchanged): the edge step above already moved
           // exactly one row, so a flick shorter than SCROLL_HOLD_DELAY_S stays a single row. Held
-          // longer, the cursor then auto-repeats every 1 / scrollSpeed s until release (timers reset
+          // longer, the cursor then auto-repeats every SCROLL_REPEAT_S until release (timers reset
           // the instant the stick leaves "down") or the last row (Math.min stops there, as before).
           if (stickMoved && stickY > 0 && Math.abs(stickY) > Math.abs(stickX)) {
             settingsDownHeld += dt;
             if (settingsDownHeld >= SCROLL_HOLD_DELAY_S) {
               settingsDownAcc += dt;
               let stepped = false;
-              const repeatS = 1 / scrollSpeed;   // SCROLL SPEED (row 20)
-              while (settingsDownAcc >= repeatS) {
-                settingsDownAcc -= repeatS;
+              while (settingsDownAcc >= SCROLL_REPEAT_S) {
+                settingsDownAcc -= SCROLL_REPEAT_S;
                 if (settingsCursor < SETTINGS_LAST_ROW) { settingsCursor++; stepped = true; }
               }
               if (stepped) updateSettingsPanel();
@@ -1241,6 +1362,25 @@ function readInput(dt) {
           } else {
             settingsDownHeld = 0;
             settingsDownAcc = 0;
+          }
+
+          // VALUE FAST SCROLL: the edge step above already changed the value once, so a flick shorter
+          // than SCROLL_HOLD_DELAY_S stays exactly one step. Held longer, the row's step repeats at an
+          // accelerating rate (valueRepeatRate) until release / direction change (timers reset).
+          const sideDir = stickMoved && Math.abs(stickX) > Math.abs(stickY) ? (stickX > 0 ? 1 : -1) : 0;
+          if (sideDir !== 0 && sideDir === settingsSideDir) {
+            settingsSideHeld += dt;
+            if (settingsSideHeld >= SCROLL_HOLD_DELAY_S) {
+              settingsSideAcc += dt * valueRepeatRate(settingsSideHeld - SCROLL_HOLD_DELAY_S);
+              while (settingsSideAcc >= 1) {
+                settingsSideAcc -= 1;
+                if (!adjustSettingValue(settingsCursor, sideDir)) { settingsSideAcc = 0; break; }
+              }
+            }
+          } else {
+            settingsSideDir = sideDir;
+            settingsSideHeld = 0;
+            settingsSideAcc = 0;
           }
 
         }
@@ -2444,12 +2584,9 @@ function _roomDims() {
   _roomDimsCache = { maxDim, height };
   return _roomDimsCache;
 }
-function _syncProxy(src) {
-  if (!src.isMesh || !src.geometry) return;
-  // SHINE THRU FURNITURE ON: furniture casts no shadows and gets no light of
-  // its own — its pixels inherit the light of the surface behind them, so the
-  // beam reads as passing through and landing on what's behind. OFF: furniture
-  // is a normal object (lit, casts shadows).
+// Furniture-class test shared by the beam / SHINE THRU systems and the pixel pass's object mask.
+// Cached on the mesh (userData.__furn). Scene-mesh pieces are furniture unless they span the room.
+function _isFurn(src) {
   if (src.userData.__furn === undefined) {
     if (src.userData.sceneMesh === true) {
       const bb = new THREE.Box3().setFromObject(src);
@@ -2461,6 +2598,15 @@ function _syncProxy(src) {
       src.userData.__furn = src.userData.isFurniture === true;
     }
   }
+  return src.userData.__furn === true;
+}
+function _syncProxy(src) {
+  if (!src.isMesh || !src.geometry) return;
+  // SHINE THRU FURNITURE ON: furniture casts no shadows and gets no light of
+  // its own — its pixels inherit the light of the surface behind them, so the
+  // beam reads as passing through and landing on what's behind. OFF: furniture
+  // is a normal object (lit, casts shadows).
+  _isFurn(src);
   let p = lightProxies.get(src);
   if (!p) {
     const recv = new THREE.Mesh(src.geometry, receiverMat);
@@ -2757,8 +2903,8 @@ function updateSettingsPanel() {
     { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 },
     { text: 'PIXEL SIZE: ' + pixelSize + '%', y: 1104 },
     { text: 'FLICKER: ' + pixelFlicker + '%', y: 1162 },
-    { text: 'SCROLL SPEED: ' + scrollSpeed + ' ROWS/S', y: 1220 },
-    { text: 'PIXEL BLUR: ' + pixelBlur + '%', y: 1278 }
+    { text: 'PIXEL BLUR: ' + pixelBlur + '%', y: 1220 },
+    { text: 'EDGE BLUR: ' + edgeBlur + '%', y: 1278 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
@@ -2810,7 +2956,7 @@ function toggleSettingsPanel() {
 }
 
 // Debug handle for console-driven verification (renderer + visibility RTs).
-window.__hi_dbg = { r: renderer, vis: () => [visRT, visRT2], eyeCams: () => [visEyeL, visEyeR] };
+window.__hi_dbg = { r: renderer, pixelRTs: () => [pixelRT, pixelMaskRT], vis: () => [visRT, visRT2], eyeCams: () => [visEyeL, visEyeR] };
 
 // ── ?fakexr=1: desktop XR simulation — exercises the per-eye vis branch locally ──
 const __dbgParams = new URLSearchParams(location.search);
