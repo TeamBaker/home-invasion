@@ -73,6 +73,16 @@ const dolly = new THREE.Group();
 dolly.add(camera);
 scene.add(dolly);
 
+// Render layers (PIXEL SIZE). Everything 3D (room, monster, hands, beam, darkness) is on
+// layer 0 and is what gets pixelated; the head-locked canvas panels (HUD, settings) are on
+// LAYER_UI and always draw sharp at full resolution in the final pass. Layers 1 and 2 are
+// owned by WebXRManager (left/right eye); the pixel composite quads use 1, 2 (VR) and 5 (desktop).
+const LAYER_WORLD = 0, LAYER_UI = 6, LAYER_PIX_DESK = 5, LAYER_PIX_EYE_L = 1, LAYER_PIX_EYE_R = 2;
+const MASK_STOCK = (1 << LAYER_WORLD) | (1 << LAYER_UI);            // 100%: draw world + panels in the one final pass (exactly stock)
+const MASK_WORLD = 1 << LAYER_WORLD;                                // low-res world pass
+const MASK_PIXEL_FINAL = (1 << LAYER_PIX_DESK) | (1 << LAYER_UI);   // pixel mode final pass: composite quad + sharp panels only
+camera.layers.mask = MASK_STOCK;
+
 scene.add(new THREE.HemisphereLight(0x8a96a8, 0x120000, 0.7));
 const key = new THREE.DirectionalLight(0xffffff, 0.35);
 key.position.set(2, 4, 1);
@@ -128,6 +138,7 @@ const hud = (() => {
   );
   mesh.position.set(0, -0.02, -1);
   mesh.renderOrder = 1000;
+  mesh.layers.set(LAYER_UI);
   mesh.visible = false;
   camera.add(mesh);
 
@@ -591,7 +602,7 @@ addEventListener('keydown', (e) => {
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 17);
+      settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, SETTINGS_LAST_ROW);
       updateSettingsPanel();
       return;
     }
@@ -648,6 +659,8 @@ addEventListener('keydown', (e) => {
         innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + (e.code === 'ArrowRight' ? 5 : -5)));
         localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
         updateSettingsPanel();
+      } else if (settingsCursor === 18) {
+        adjustPixelSize(e.code === 'ArrowRight' ? 1 : -1);
       }
       return;
     }
@@ -757,9 +770,196 @@ let proxyStamp = 0;
 let visFrameStamp = 0;
 const _thruHidden = [];          // reused per frame (no per-frame allocation)
 
+// ===================== PIXEL SIZE =====================
+// All 3D (layer 0: room, furniture, monster, hands, beam, darkness) is drawn into ONE low-resolution
+// render target and shown with nearest-neighbour filtering by a clip-space quad (one per eye in VR);
+// the canvas panels (layer LAYER_UI) are drawn after it at full resolution, so they stay sharp.
+// Cost: the world is rendered once per eye exactly as stock but into fewer pixels, plus one tiny
+// composite quad; the pass only exists while PIXEL SIZE < 100%.
+//
+// Mapping (derived): the slider value p is the percentage of the drawing buffer's linear
+// resolution the world is rendered at, so
+//     render scale = p / 100          one block edge = 100 / p device pixels
+//     100% -> scale 1, 1 px  = STOCK (pass skipped entirely: the exact stock render path)
+//      50% -> scale 1/2, 2 px blocks        25% -> 4 px blocks
+// The low end is the coarsest block we allow, PIXEL_MAX_BLOCK_PX device px, so the minimum slider
+// value is 100 / PIXEL_MAX_BLOCK_PX (= 10%). Steps of 1% like the other 1% sliders.
+const PIXEL_MAX_BLOCK_PX = 10;
+const PIXEL_MIN_PCT = 100 / PIXEL_MAX_BLOCK_PX;
+const _storedPixel = localStorage.getItem('mrh-pixel-size');
+let pixelSize = _storedPixel === null ? 100 : Math.max(PIXEL_MIN_PCT, Math.min(100, Math.round(+_storedPixel) || 100));
+let pixelActive = false;     // set per frame: pixelSize < 100 and the pass is usable
+let pixelBusy = false;       // true while the nested world render runs (scene.onBeforeRender re-entry guard)
+let pixelW = 0, pixelH = 0;  // size of the low-res target this frame
+let pixelRT = null;          // allocated once (resized only when its target size changes), reused every frame
+let pixelCam = null;         // XR: array camera mirroring the XR eyes with scaled viewports
+const pixelEyes = [null, null];
+const pixelQuads = [null, null, null];   // [desktop, left eye, right eye]
+let flashHook = null;        // flashlight's per-render shadow/visibility passes (installed by createFlashlight)
+
+const PIXEL_VERT = `
+  uniform vec4 uRect;            // this eye's rectangle inside the low-res target, in uv: xy = origin, zw = size
+  varying vec2 vUv;
+  void main() {
+    vUv = uRect.xy + uv * uRect.zw;
+    gl_Position = vec4(position.xy, 0.0, 1.0);   // clip-space quad: fills the whole viewport (= one eye)
+  }
+`;
+const PIXEL_FRAG = `
+  uniform sampler2D uTex;        // low-res world, NearestFilter: hard block edges
+  varying vec2 vUv;
+  void main() {
+    gl_FragColor = texture2D(uTex, vUv);   // already display-encoded by the world pass: copied as is
+  }
+`;
+
+function adjustPixelSize(dir) {
+  pixelSize = Math.max(PIXEL_MIN_PCT, Math.min(100, pixelSize + dir));
+  localStorage.setItem('mrh-pixel-size', String(pixelSize));
+  updateSettingsPanel();   // the loop reads pixelSize every frame: live
+}
+
+function createPixelPass() {
+  // The target mimics the XR framebuffer: three picks the output colour space from an
+  // isXRRenderTarget's texture (sRGB) and keeps the 8-bit storage linear, so materials encode to
+  // display values exactly as they do on screen and blending behaves identically to stock.
+  pixelRT = new THREE.WebGLRenderTarget(1, 1, {
+    depthBuffer: true, stencilBuffer: true,   // the flashlight darkness passes use stencil
+    samples: 0, generateMipmaps: false,
+    minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+  });
+  pixelRT.texture.colorSpace = THREE.SRGBColorSpace;
+  pixelRT.isXRRenderTarget = true;
+
+  for (let i = 0; i < 2; i++) {
+    pixelEyes[i] = new THREE.PerspectiveCamera();
+    pixelEyes[i].viewport = new THREE.Vector4();
+    pixelEyes[i].matrixWorldAutoUpdate = false;
+    pixelEyes[i].layers.mask = MASK_WORLD;
+  }
+  pixelCam = new THREE.ArrayCamera([pixelEyes[0], pixelEyes[1]]);
+  pixelCam.matrixWorldAutoUpdate = false;
+  pixelCam.layers.mask = MASK_WORLD;
+
+  const geo = new THREE.PlaneGeometry(2, 2);
+  const layers = [LAYER_PIX_DESK, LAYER_PIX_EYE_L, LAYER_PIX_EYE_R];
+  for (let i = 0; i < 3; i++) {
+    const q = new THREE.Mesh(geo, new THREE.ShaderMaterial({
+      uniforms: { uTex: { value: pixelRT.texture }, uRect: { value: new THREE.Vector4(0, 0, 1, 1) } },
+      vertexShader: PIXEL_VERT,
+      fragmentShader: PIXEL_FRAG,
+      depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+    }));
+    q.frustumCulled = false;
+    q.renderOrder = -1;
+    q.layers.set(layers[i]);
+    q.visible = false;
+    scene.add(q);
+    pixelQuads[i] = q;
+  }
+}
+
+// Per frame, before the final render: pick the mode and route layers.
+function updatePixelMode() {
+  const xr = renderer.xr.isPresenting;
+  pixelActive = pixelSize < 100 && (!xr || renderer.xr.getCamera().cameras.length === 2);
+  if (pixelActive && !pixelRT) createPixelPass();
+  camera.layers.mask = pixelActive ? MASK_PIXEL_FINAL : MASK_STOCK;
+  if (pixelQuads[0]) {
+    pixelQuads[0].visible = pixelActive && !xr;
+    pixelQuads[1].visible = pixelQuads[2].visible = pixelActive && xr;
+  }
+}
+
+// Framebuffer size the screen-space flashlight shaders index with gl_FragCoord: the low-res
+// target while the world renders into it, the canvas otherwise.
+function fbWidth(r) { return pixelActive ? pixelW : r.domElement.width; }
+function fbHeight(r) { return pixelActive ? pixelH : r.domElement.height; }
+
+// Size the low-res target (and per-eye viewports / composite rects) for this frame.
+function preparePixelTarget(r) {
+  const s = pixelSize / 100;
+  const xr = r.xr.isPresenting;
+  let bw = r.domElement.width, bh = r.domElement.height;
+  if (xr) {   // the XR framebuffer is the union of the eye viewports
+    const subs = r.xr.getCamera().cameras;
+    bw = bh = 0;
+    for (let i = 0; i < 2; i++) { const v = subs[i].viewport; bw = Math.max(bw, v.x + v.width); bh = Math.max(bh, v.y + v.height); }
+  }
+  pixelW = Math.max(2, Math.round(bw * s));
+  if (xr) pixelW = 2 * Math.round(pixelW / 2);   // two equal eye halves (the shaders split at W/2)
+  pixelH = Math.max(1, Math.round(bh * s));
+  if (pixelRT.width !== pixelW || pixelRT.height !== pixelH) pixelRT.setSize(pixelW, pixelH);
+  if (!xr) return;
+  const subs = r.xr.getCamera().cameras;
+  for (let i = 0; i < 2; i++) {
+    const v = subs[i].viewport;
+    const x0 = Math.round(v.x * s), x1 = Math.round((v.x + v.width) * s);
+    const y0 = Math.round(v.y * s), y1 = Math.round((v.y + v.height) * s);
+    pixelEyes[i].viewport.set(x0, y0, x1 - x0, y1 - y0);
+    pixelQuads[1 + i].material.uniforms.uRect.value.set(x0 / pixelW, y0 / pixelH, (x1 - x0) / pixelW, (y1 - y0) / pixelH);
+  }
+}
+
+// The one world render: whole scene (layer 0) into the low-res target. Runs inside the final
+// render's scene.onBeforeRender (after the flashlight shadow/visibility passes, before the
+// framebuffer is bound/cleared), like those passes: no mid-frame framebuffer switch.
+function renderPixelWorld(r) {
+  pixelBusy = true;
+  const xrEnabled = r.xr.enabled;
+  const prevTarget = r.getRenderTarget();
+  const xr = r.xr.isPresenting;
+  if (xr) {
+    // Same as the visibility pass: XR off, dedicated cameras that mirror the XR eyes.
+    const xrCam = r.xr.getCamera();
+    pixelCam.projectionMatrix.copy(xrCam.projectionMatrix);
+    pixelCam.matrixWorld.copy(xrCam.matrixWorld);
+    pixelCam.matrixWorldInverse.copy(xrCam.matrixWorldInverse);
+    for (let i = 0; i < 2; i++) {
+      const sub = xrCam.cameras[i];
+      pixelEyes[i].projectionMatrix.copy(sub.projectionMatrix);
+      pixelEyes[i].matrixWorld.copy(sub.matrixWorld);
+      pixelEyes[i].matrixWorldInverse.copy(sub.matrixWorldInverse);
+    }
+  } else {
+    camera.layers.mask = MASK_WORLD;
+  }
+  r.xr.enabled = false;
+  r.setRenderTarget(pixelRT);
+  scene.matrixWorldAutoUpdate = false;   // the outer render just refreshed every world matrix
+  r.render(scene, xr ? pixelCam : camera);
+  scene.matrixWorldAutoUpdate = true;
+  r.setRenderTarget(prevTarget);
+  r.xr.enabled = xrEnabled;
+  camera.layers.mask = MASK_PIXEL_FINAL;
+  pixelBusy = false;
+}
+
+// Single entry point on the scene: re-entry guard, flashlight passes, then the pixel world pass.
+scene.onBeforeRender = function (r, s, c, rt) {
+  if (pixelBusy) return;
+  if (pixelActive) {
+    preparePixelTarget(r);
+    if (!r.xr.isPresenting) camera.layers.mask = MASK_STOCK;   // desktop visibility pass renders through `camera`
+  }
+  if (flashHook) flashHook.call(this, r, s, c, rt);
+  if (pixelActive) renderPixelWorld(r);
+};
+
 // Settings panel (Y button / Tab)
 let settingsPanelOpen = false;
 let settingsCursor = 0;
+const SETTINGS_LAST_ROW = 18;                     // rows 0..18 (19 rows)
+const SETTINGS_H = 1164;                          // canvas px: the old 1106 + one 58 px row (last row y = 60 + 58 * 18 = 1104; its box ends 1130, card edge 1156)
+// Joystick fast scroll timing. Crossing the whole list while held takes SCROLL_FULL_PANEL_S, so one
+// step every SCROLL_FULL_PANEL_S / SETTINGS_LAST_ROW. SCROLL_HOLD_DELAY_S is the longest a deliberate
+// single-row flick lasts (typical flick < 0.25 s) before it counts as "held" and starts repeating.
+// Top-to-bottom while held = SCROLL_HOLD_DELAY_S + SCROLL_FULL_PANEL_S = 1.5 s.
+const SCROLL_FULL_PANEL_S = 1.2;
+const SCROLL_REPEAT_S = SCROLL_FULL_PANEL_S / SETTINGS_LAST_ROW;
+const SCROLL_HOLD_DELAY_S = 0.3;
+let settingsDownHeld = 0;      // seconds the stick has been held DOWN
+let settingsDownAcc = 0;       // time banked toward the next auto-repeat step
 let settingsPanel = null;      // camera-attached canvas quad (XR-visible)
 let settingsCanvas = null;
 let settingsCtx = null;
@@ -815,7 +1015,7 @@ addEventListener('mousemove', (e) => {
 
 const input = { moveX: 0, moveY: 0, turnX: 0 };
 let debugBtnWasDown = false;
-function readInput() {
+function readInput(dt) {
   input.moveX = input.moveY = input.turnX = 0;
   const session = renderer.xr.getSession();
   if (session) {
@@ -864,7 +1064,7 @@ function readInput() {
 
           if (stickMoved && settingsStickWasZero) {
             if (Math.abs(stickY) > Math.abs(stickX)) {
-              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(17, settingsCursor + 1);
+              settingsCursor = stickY < 0 ? Math.max(0, settingsCursor - 1) : Math.min(SETTINGS_LAST_ROW, settingsCursor + 1);
               updateSettingsPanel();
             } else if (settingsCursor === 1) {
               roomBrightness = Math.max(0, Math.min(100, roomBrightness + (stickX > 0 ? 1 : -1)));
@@ -918,10 +1118,32 @@ function readInput() {
               innerLightDiameter = Math.max(0, Math.min(100, innerLightDiameter + (stickX > 0 ? 5 : -5)));
               localStorage.setItem('mrh-inner-light-diam', String(innerLightDiameter));
               updateSettingsPanel();
+            } else if (settingsCursor === 18) {
+              adjustPixelSize(stickX > 0 ? 1 : -1);
             }
             settingsStickWasZero = false;
           } else if (!stickMoved) {
             settingsStickWasZero = true;
+          }
+
+          // JOYSTICK FAST SCROLL (DOWN only; UP is unchanged): the edge step above already moved
+          // exactly one row, so a flick shorter than SCROLL_HOLD_DELAY_S stays a single row. Held
+          // longer, the cursor then auto-repeats every SCROLL_REPEAT_S until release (timers reset
+          // the instant the stick leaves "down") or the last row (Math.min stops there, as before).
+          if (stickMoved && stickY > 0 && Math.abs(stickY) > Math.abs(stickX)) {
+            settingsDownHeld += dt;
+            if (settingsDownHeld >= SCROLL_HOLD_DELAY_S) {
+              settingsDownAcc += dt;
+              let stepped = false;
+              while (settingsDownAcc >= SCROLL_REPEAT_S) {
+                settingsDownAcc -= SCROLL_REPEAT_S;
+                if (settingsCursor < SETTINGS_LAST_ROW) { settingsCursor++; stepped = true; }
+              }
+              if (stepped) updateSettingsPanel();
+            }
+          } else {
+            settingsDownHeld = 0;
+            settingsDownAcc = 0;
           }
 
         }
@@ -1198,7 +1420,7 @@ function loop(time, frame) {
     renderer.xr.updateCamera(camera);
   }
 
-  const inp = readInput();
+  const inp = readInput(dt);
 
   if (state === 'playing') {
     elapsed += dt;
@@ -1224,6 +1446,7 @@ function loop(time, frame) {
 
   hud.update(dt);
   if (window.__dbgTick) window.__dbgTick(dt);
+  updatePixelMode();
   renderer.render(scene, camera);
 }
 renderer.setAnimationLoop(loop);
@@ -1542,9 +1765,7 @@ function createFlashlight() {
   // Shadow pass runs inside the main render, right after three.js has refreshed every
   // world matrix (so the monster/dolly are this frame's) and before the eye buffers are
   // bound/cleared — no mid-frame framebuffer switch on Quest's tiled GPU.
-  const prevBeforeRender = scene.onBeforeRender;
-  scene.onBeforeRender = function (r, s, c, rt) {
-    prevBeforeRender.call(this, r, s, c, rt);
+  flashHook = function (r, s, c, rt) {
     if (flashlightMode) {
       renderFlashlightShadow(r);
       // Update cone darkness uniforms with visibility texture
@@ -1561,8 +1782,8 @@ function createFlashlight() {
         // The canvas backing store IS the buffer we render into: on desktop it is
         // the drawing buffer, and WebXRManager.setSize() resizes it to the full
         // side-by-side XR texture (both eyes) at session start.
-        uniforms.uHalfW.value = r.xr.isPresenting ? r.domElement.width / 2 : r.domElement.width;
-        uniforms.uBufH.value = r.domElement.height;
+        uniforms.uHalfW.value = r.xr.isPresenting ? fbWidth(r) / 2 : fbWidth(r);
+        uniforms.uBufH.value = fbHeight(r);
       }
       if (flashlightOver && flashlightOver.visible && visRT) {
         const uOver = flashlightOver.material.uniforms;
@@ -1571,8 +1792,8 @@ function createFlashlight() {
         uOver.uVisBlurTex.value = lightBlur > 0 ? visBlurRT.texture : visRT.texture;
         if (visRT2) uOver.uVisBlurTex2.value = lightBlur > 0 ? visBlurRT2.texture : visRT2.texture;
         uOver.uDynOnly.value = blurDynOnly ? 1 : 0;
-        uOver.uHalfW.value = r.xr.isPresenting ? r.domElement.width / 2 : r.domElement.width;
-        uOver.uBufH.value = r.domElement.height;
+        uOver.uHalfW.value = r.xr.isPresenting ? fbWidth(r) / 2 : fbWidth(r);
+        uOver.uBufH.value = fbHeight(r);
         uOver.uMaskStrength.value = maskStrength;
       }
     }
@@ -2383,7 +2604,7 @@ function createSettingsPanel() {
 
   settingsCanvas = document.createElement('canvas');
   settingsCanvas.width = 512;
-  settingsCanvas.height = 1106;
+  settingsCanvas.height = SETTINGS_H;
   settingsCtx = settingsCanvas.getContext('2d');
   settingsTex = new THREE.CanvasTexture(settingsCanvas);
 
@@ -2393,8 +2614,9 @@ function createSettingsPanel() {
     depthTest: false,
     depthWrite: false
   });
-  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * 1106 / 758), mat);   // same metres-per-pixel as before
+  settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * SETTINGS_H / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
+  settingsPanel.layers.set(LAYER_UI);
   settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
   camera.add(settingsPanel);
@@ -2405,7 +2627,7 @@ function createSettingsPanel() {
 function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
-  const W = 512, H = 1106;
+  const W = 512, H = SETTINGS_H;
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -2435,7 +2657,8 @@ function updateSettingsPanel() {
     { text: 'INNER BEAM DIAMETER: ' + innerBeamDiameter + '%', y: 872 },
     { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 },
     { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 },
-    { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 }
+    { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 },
+    { text: 'PIXEL SIZE: ' + pixelSize + '%', y: 1104 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
@@ -2478,6 +2701,7 @@ function toggleSettingsPanel() {
 
     if (settingsPanelOpen) {
       settingsCursor = 0;
+      settingsDownHeld = settingsDownAcc = 0;
       updateSettingsPanel();
     }
   } catch (err) {
@@ -2507,6 +2731,9 @@ if (__dbgParams.has('fakexr')) {
     fakeXR.projectionMatrix.copy(camera.projectionMatrix);
     fakeXR.matrixWorld.copy(camera.matrixWorld);
     fakeXR.matrixWorldInverse.copy(camera.matrixWorldInverse);
+    fakeSubL.layers.mask = camera.layers.mask | 0b010;   // as WebXRManager.updateCamera does
+    fakeSubR.layers.mask = camera.layers.mask | 0b100;
+    fakeXR.layers.mask = fakeSubL.layers.mask | fakeSubR.layers.mask;
     for (const pair of [[fakeSubL, -0.032], [fakeSubR, 0.032]]) {
       const sub = pair[0], dx = pair[1];
       sub.matrixWorld.copy(camera.matrixWorld);

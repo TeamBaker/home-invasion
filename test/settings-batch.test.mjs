@@ -50,14 +50,15 @@ test('MONSTER setting: persisted toggle row, trigger/enter only, gates AI + rend
   assert.ok(/mrh-monster', monsterOn \? '1' : '0'/.test(fn));
 });
 
-test('settings panel: 18 rows, canvas grew by one row, cursor reaches row 17', () => {
-  assert.ok(main.includes('settingsCanvas.height = 1106;') && main.includes('1.036 * 1106 / 758') && main.includes('const W = 512, H = 1106;'));
+test('settings panel: 19 rows, canvas grew by one row, cursor reaches row 18 (PIXEL SIZE)', () => {
+  assert.ok(main.includes('const SETTINGS_H = 1164;') && main.includes('settingsCanvas.height = SETTINGS_H;') && main.includes('1.036 * SETTINGS_H / 758') && main.includes('const W = 512, H = SETTINGS_H;'));
   const rows = main.match(/const rows = \[([\s\S]*?)\n  \];/)[1];
   const ys = [...rows.matchAll(/y: (\d+)/g)].map((m) => +m[1]);
-  assert.equal(ys.length, 18);
+  assert.equal(ys.length, 19);
   ys.forEach((y, i) => assert.equal(y, 60 + 58 * i, 'row ' + i + ' keeps the 58px pitch'));
-  assert.ok(ys[17] + 26 < 1106 - 8, 'last row inside the card');
-  assert.ok(main.includes("settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, 17)") && main.includes('Math.min(17, settingsCursor + 1)'));
+  assert.ok(ys[18] + 26 < 1164 - 8, 'last row inside the card');
+  assert.ok(main.includes('const SETTINGS_LAST_ROW = 18;'));
+  assert.ok(main.includes("settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, SETTINGS_LAST_ROW)") && main.includes('Math.min(SETTINGS_LAST_ROW, settingsCursor + 1)'));
 });
 
 test('FLASHLIGHT MODE persists (new key), restored at the end of boot; every flashlight slider/toggle has a key', () => {
@@ -69,7 +70,7 @@ test('FLASHLIGHT MODE persists (new key), restored at the end of boot; every fla
   }
 });
 
-test('version stamp is shadow72 everywhere in index.html', () => {
+test('version stamp is shadow73 everywhere in index.html', () => {
   const stamps = new Set(html.match(/v=shadow\d+/g));
-  assert.deepEqual([...stamps], ['v=shadow72']);
+  assert.deepEqual([...stamps], ['v=shadow73']);
 });
