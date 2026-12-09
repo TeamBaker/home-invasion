@@ -661,6 +661,12 @@ addEventListener('keydown', (e) => {
         updateSettingsPanel();
       } else if (settingsCursor === 18) {
         adjustPixelSize(e.code === 'ArrowRight' ? 1 : -1);
+      } else if (settingsCursor === 19) {
+        adjustPixelFlicker(e.code === 'ArrowRight' ? 1 : -1);
+      } else if (settingsCursor === 20) {
+        adjustScrollSpeed(e.code === 'ArrowRight' ? 1 : -1);
+      } else if (settingsCursor === 21) {
+        adjustPixelBlur(e.code === 'ArrowRight' ? 5 : -5);
       }
       return;
     }
@@ -805,13 +811,82 @@ const PIXEL_VERT = `
     gl_Position = vec4(position.xy, 0.0, 1.0);   // clip-space quad: fills the whole viewport (= one eye)
   }
 `;
+// FLICKER + PIXEL BLUR live in this same composite pass (no extra full-screen pass): both work on
+// game-pixel CELLS, i.e. texels of the low-res target, so they follow the PIXEL SIZE grid.
+//   FLICKER f (0..1): every cell gets its own random black layer of opacity f * n, n in [0,1)
+//     re-rolled each frame (uSeed). Composited "black over" the premultiplied cell, so it also
+//     dims passthrough seen through transparent cells: rgb * (1 - d), a + d * (1 - a).
+//   PIXEL BLUR b (cells, 0..2): the output is a box filter b cells wide (per axis) over the cell
+//     colours, centred on this fragment. b < 1 only softens the seams between cells; b = 2 also
+//     pulls each cell's interior toward its neighbours (object <-> world and object <-> itself).
+//     Per axis the box covers at most cells c-1, c, c+1, with exact overlap weights. Taps are
+//     clamped to this eye's rectangle so the two eyes never bleed into each other.
+//   f = 0 and b = 0: the plain nearest copy, bit-identical to the PIXEL SIZE-only pass.
 const PIXEL_FRAG = `
   uniform sampler2D uTex;        // low-res world, NearestFilter: hard block edges
+  uniform vec4 uRect;            // this eye's rectangle inside the low-res target (uv)
+  uniform vec2 uTexSize;         // low-res target size in cells
+  uniform float uFlicker;        // max black opacity per cell, 0..1
+  uniform float uBlur;           // box width in cells, 0..2
+  uniform float uSeed;           // per-frame flicker seed
   varying vec2 vUv;
+  float cellNoise(vec2 c) {      // hash of (cell, frame) -> [0,1)
+    vec3 p = fract(vec3(c, uSeed) * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+  }
+  vec4 flick(vec4 t, vec2 c) {
+    float d = uFlicker * cellNoise(c);
+    return vec4(t.rgb * (1.0 - d), t.a + d * (1.0 - t.a));
+  }
   void main() {
-    gl_FragColor = texture2D(uTex, vUv);   // already display-encoded by the world pass: copied as is
+    vec2 p = vUv * uTexSize;     // position in cell units
+    vec2 c = floor(p);           // this fragment's cell
+    if (uBlur <= 0.0) {
+      vec4 t = texture2D(uTex, vUv);   // already display-encoded by the world pass: copied as is
+      gl_FragColor = uFlicker > 0.0 ? flick(t, c) : t;
+      return;
+    }
+    vec2 f = p - c;
+    float h = 0.5 * uBlur;
+    vec3 wx = vec3(max(0.0, h - f.x), min(f.x + h, 1.0) - max(f.x - h, 0.0), max(0.0, f.x + h - 1.0)) / uBlur;
+    vec3 wy = vec3(max(0.0, h - f.y), min(f.y + h, 1.0) - max(f.y - h, 0.0), max(0.0, f.y + h - 1.0)) / uBlur;
+    vec2 lo = floor(uRect.xy * uTexSize + 0.5);
+    vec2 hi = floor((uRect.xy + uRect.zw) * uTexSize + 0.5) - 1.0;
+    vec4 acc = vec4(0.0);
+    for (int j = 0; j < 3; j++) {
+      for (int i = 0; i < 3; i++) {
+        vec2 q = clamp(c + vec2(float(i) - 1.0, float(j) - 1.0), lo, hi);
+        acc += wx[i] * wy[j] * flick(texture2D(uTex, (q + 0.5) / uTexSize), q);
+      }
+    }
+    gl_FragColor = acc;
   }
 `;
+
+// FLICKER (row 19): max per-cell black flicker, %. PIXEL BLUR (row 21): % of the widest blur
+// (100% = a 2-cell box). Both only exist inside the pixel pass, i.e. while PIXEL SIZE < 100%.
+const _storedFlicker = localStorage.getItem('mrh-pixel-flicker');
+let pixelFlicker = _storedFlicker === null ? 15 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
+const _storedPixBlur = localStorage.getItem('mrh-pixel-blur');
+let pixelBlur = _storedPixBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
+let pixelSeed = 0;           // flicker frame counter (wraps; keeps the hash input small)
+const pixelUniforms = {      // shared by the three composite quads (only uRect is per quad)
+  uTex: { value: null }, uTexSize: { value: new THREE.Vector2(1, 1) },
+  uFlicker: { value: 0 }, uBlur: { value: 0 }, uSeed: { value: 0 },
+};
+
+function adjustPixelFlicker(dir) {
+  pixelFlicker = Math.max(0, Math.min(100, pixelFlicker + dir));
+  localStorage.setItem('mrh-pixel-flicker', String(pixelFlicker));
+  updateSettingsPanel();   // read every frame by preparePixelTarget: live
+}
+
+function adjustPixelBlur(dir) {
+  pixelBlur = Math.max(0, Math.min(100, pixelBlur + dir));
+  localStorage.setItem('mrh-pixel-blur', String(pixelBlur));
+  updateSettingsPanel();
+}
 
 function adjustPixelSize(dir) {
   pixelSize = Math.max(PIXEL_MIN_PCT, Math.min(100, pixelSize + dir));
@@ -830,6 +905,7 @@ function createPixelPass() {
   });
   pixelRT.texture.colorSpace = THREE.SRGBColorSpace;
   pixelRT.isXRRenderTarget = true;
+  pixelUniforms.uTex.value = pixelRT.texture;
 
   for (let i = 0; i < 2; i++) {
     pixelEyes[i] = new THREE.PerspectiveCamera();
@@ -845,7 +921,8 @@ function createPixelPass() {
   const layers = [LAYER_PIX_DESK, LAYER_PIX_EYE_L, LAYER_PIX_EYE_R];
   for (let i = 0; i < 3; i++) {
     const q = new THREE.Mesh(geo, new THREE.ShaderMaterial({
-      uniforms: { uTex: { value: pixelRT.texture }, uRect: { value: new THREE.Vector4(0, 0, 1, 1) } },
+      uniforms: { uTex: pixelUniforms.uTex, uRect: { value: new THREE.Vector4(0, 0, 1, 1) }, uTexSize: pixelUniforms.uTexSize,
+        uFlicker: pixelUniforms.uFlicker, uBlur: pixelUniforms.uBlur, uSeed: pixelUniforms.uSeed },
       vertexShader: PIXEL_VERT,
       fragmentShader: PIXEL_FRAG,
       depthTest: false, depthWrite: false, blending: THREE.NoBlending,
@@ -890,6 +967,11 @@ function preparePixelTarget(r) {
   if (xr) pixelW = 2 * Math.round(pixelW / 2);   // two equal eye halves (the shaders split at W/2)
   pixelH = Math.max(1, Math.round(bh * s));
   if (pixelRT.width !== pixelW || pixelRT.height !== pixelH) pixelRT.setSize(pixelW, pixelH);
+  pixelUniforms.uTexSize.value.set(pixelW, pixelH);
+  pixelUniforms.uFlicker.value = pixelFlicker / 100;
+  pixelUniforms.uBlur.value = 2 * pixelBlur / 100;
+  pixelSeed = (pixelSeed + 1) % 1024;
+  pixelUniforms.uSeed.value = pixelSeed;
   if (!xr) return;
   const subs = r.xr.getCamera().cameras;
   for (let i = 0; i < 2; i++) {
@@ -949,15 +1031,23 @@ scene.onBeforeRender = function (r, s, c, rt) {
 // Settings panel (Y button / Tab)
 let settingsPanelOpen = false;
 let settingsCursor = 0;
-const SETTINGS_LAST_ROW = 18;                     // rows 0..18 (19 rows)
-const SETTINGS_H = 1164;                          // canvas px: the old 1106 + one 58 px row (last row y = 60 + 58 * 18 = 1104; its box ends 1130, card edge 1156)
-// Joystick fast scroll timing. Crossing the whole list while held takes SCROLL_FULL_PANEL_S, so one
-// step every SCROLL_FULL_PANEL_S / SETTINGS_LAST_ROW. SCROLL_HOLD_DELAY_S is the longest a deliberate
-// single-row flick lasts (typical flick < 0.25 s) before it counts as "held" and starts repeating.
-// Top-to-bottom while held = SCROLL_HOLD_DELAY_S + SCROLL_FULL_PANEL_S = 1.5 s.
-const SCROLL_FULL_PANEL_S = 1.2;
-const SCROLL_REPEAT_S = SCROLL_FULL_PANEL_S / SETTINGS_LAST_ROW;
+const SETTINGS_LAST_ROW = 21;                     // rows 0..21 (22 rows)
+const SETTINGS_H = 1338;                          // canvas px: 1164 + three 58 px rows (last row y = 60 + 58 * 21 = 1278; its box ends 1304, card edge 1330)
+// Joystick fast scroll timing. While held, the cursor auto-repeats at scrollSpeed rows per second
+// (SCROLL SPEED, row 20), i.e. one step every 1 / scrollSpeed s. SCROLL_HOLD_DELAY_S is the longest
+// a deliberate single-row flick lasts (typical flick < 0.25 s) before it counts as "held" and starts
+// repeating. Default SCROLL_SPEED_DEFAULT = 18 rows / 1.2 s = 15 rows/s: exactly the shadow73 rate.
+const SCROLL_SPEED_DEFAULT = 15;
+const SCROLL_SPEED_MIN = 2, SCROLL_SPEED_MAX = 40;
 const SCROLL_HOLD_DELAY_S = 0.3;
+const _storedScroll = localStorage.getItem('mrh-scroll-speed');
+let scrollSpeed = _storedScroll === null ? SCROLL_SPEED_DEFAULT
+  : Math.max(SCROLL_SPEED_MIN, Math.min(SCROLL_SPEED_MAX, Math.round(+_storedScroll) || SCROLL_SPEED_DEFAULT));
+function adjustScrollSpeed(dir) {
+  scrollSpeed = Math.max(SCROLL_SPEED_MIN, Math.min(SCROLL_SPEED_MAX, scrollSpeed + dir));
+  localStorage.setItem('mrh-scroll-speed', String(scrollSpeed));
+  updateSettingsPanel();   // readInput reads scrollSpeed every frame: live
+}
 let settingsDownHeld = 0;      // seconds the stick has been held DOWN
 let settingsDownAcc = 0;       // time banked toward the next auto-repeat step
 let settingsPanel = null;      // camera-attached canvas quad (XR-visible)
@@ -1120,6 +1210,12 @@ function readInput(dt) {
               updateSettingsPanel();
             } else if (settingsCursor === 18) {
               adjustPixelSize(stickX > 0 ? 1 : -1);
+            } else if (settingsCursor === 19) {
+              adjustPixelFlicker(stickX > 0 ? 1 : -1);
+            } else if (settingsCursor === 20) {
+              adjustScrollSpeed(stickX > 0 ? 1 : -1);
+            } else if (settingsCursor === 21) {
+              adjustPixelBlur(stickX > 0 ? 5 : -5);
             }
             settingsStickWasZero = false;
           } else if (!stickMoved) {
@@ -1128,15 +1224,16 @@ function readInput(dt) {
 
           // JOYSTICK FAST SCROLL (DOWN only; UP is unchanged): the edge step above already moved
           // exactly one row, so a flick shorter than SCROLL_HOLD_DELAY_S stays a single row. Held
-          // longer, the cursor then auto-repeats every SCROLL_REPEAT_S until release (timers reset
+          // longer, the cursor then auto-repeats every 1 / scrollSpeed s until release (timers reset
           // the instant the stick leaves "down") or the last row (Math.min stops there, as before).
           if (stickMoved && stickY > 0 && Math.abs(stickY) > Math.abs(stickX)) {
             settingsDownHeld += dt;
             if (settingsDownHeld >= SCROLL_HOLD_DELAY_S) {
               settingsDownAcc += dt;
               let stepped = false;
-              while (settingsDownAcc >= SCROLL_REPEAT_S) {
-                settingsDownAcc -= SCROLL_REPEAT_S;
+              const repeatS = 1 / scrollSpeed;   // SCROLL SPEED (row 20)
+              while (settingsDownAcc >= repeatS) {
+                settingsDownAcc -= repeatS;
                 if (settingsCursor < SETTINGS_LAST_ROW) { settingsCursor++; stepped = true; }
               }
               if (stepped) updateSettingsPanel();
@@ -2658,7 +2755,10 @@ function updateSettingsPanel() {
     { text: 'INNER LIGHT DIAMETER: ' + innerLightDiameter + '%', y: 930 },
     { text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 },
     { text: 'BEAM DEBUG: ' + (beamDebug ? 'ON' : 'OFF'), y: 1046 },
-    { text: 'PIXEL SIZE: ' + pixelSize + '%', y: 1104 }
+    { text: 'PIXEL SIZE: ' + pixelSize + '%', y: 1104 },
+    { text: 'FLICKER: ' + pixelFlicker + '%', y: 1162 },
+    { text: 'SCROLL SPEED: ' + scrollSpeed + ' ROWS/S', y: 1220 },
+    { text: 'PIXEL BLUR: ' + pixelBlur + '%', y: 1278 }
   ];
   ctx.textBaseline = 'middle';
   for (let i = 0; i < rows.length; i++) {
