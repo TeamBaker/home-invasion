@@ -104,7 +104,36 @@ test('FLICKER / PIXEL BLUR / EDGE BLUR rows 19-21: keyboard + stick handlers, de
   for (const u of ['uFlicker', 'uBlur', 'uEdge', 'uSeed', 'uTexSize', 'uRect']) assert.ok(new RegExp(`uniform \\w+ ${u};`).test(frag), u + ' declared in the shader template');
   assert.ok(/uniform sampler2D uMask;/.test(frag));
   assert.ok(/if \(uBlur <= 0\.0 && uEdge <= 0\.0\)/.test(frag) && /flick\(texture2D\(uTex, vUv\), c\)/.test(frag), 'zero settings = plain copy');
-  assert.ok(/float d = uFlicker \* cellNoise\(c\) \* isObj\(c\);/.test(frag), 'flicker is multiplied by the object mask');
+  assert.ok(/float d = uFlicker \* cellNoise\(c\) \* isObj\(c\) \* \(1\.0 - isEx\(c\)\);/.test(frag), 'flicker is multiplied by the object mask, caster cells exempt');
   for (const name of ['PIXEL_MASK_VERT', 'PIXEL_MASK_FRAG']) assert.ok(/^[\x00-\x7F]*$/.test(main.match(new RegExp(`const ${name} = \`([\\s\\S]*?)\`;`))[1]), name + ' ASCII');
-  assert.ok(main.includes('if (pixelFlicker > 0 || edgeBlur > 0) renderPixelMask('), 'mask pass skipped when nothing reads it');
+  assert.ok(main.includes('if (pixelFlicker > 0 || pixelBlur > 0 || edgeBlur > 0) renderPixelMask('), 'mask pass skipped when nothing reads it');
+});
+
+test('SHADOW CASTERS (monster + hand blocks) are exempt from FLICKER / PIXEL BLUR / EDGE BLUR', () => {
+  const frag = main.match(/const PIXEL_FRAG = `([\s\S]*?)`;/)[1];
+  // one general registry; monster and grips are registered, mask pass walks the registry
+  assert.ok(/function registerShadowCaster\(root, isActive\)/.test(main));
+  assert.ok(main.includes('registerShadowCaster(grip);') && main.includes('registerShadowCaster(monster.root, () => monsterOn);'));
+  assert.ok(/shadowCasterRoots\[i\][\s\S]{0,120}traverse\(_maskSyncCaster\)/.test(main));
+  assert.ok(main.includes('pixelMaskCasterMat = maskMat(new THREE.Vector2(1, 1));'), 'caster class lives in the same single mask target (g channel)');
+  assert.equal((main.match(/pixelMaskRT = new THREE\.WebGLRenderTarget/g) || []).length, 1, 'still one mask target');
+  // shader: exempt cell short-circuits before any blur; exempt taps never contribute; flicker excludes casters
+  assert.ok(/if \(isEx\(c\) > 0\.5\) \{[^}]*gl_FragColor = texture2D\(uTex, vUv\);\s*return;/.test(frag));
+  assert.ok(/w > 0\.0 && isEx\(q\) < 0\.5/.test(frag));
+  assert.ok(/uBlur <= 0\.0 && uEdge <= 0\.0\) \{\s*gl_FragColor = flick\(texture2D\(uTex, vUv\), c\);/.test(frag), 'zero FX path unchanged');
+  // flashlight pipeline untouched by the registry: casters of the shadow passes still come from _syncProxy
+  assert.ok(main.includes('monster.root.traverse(_syncProxy)'));
+});
+
+test('SHADOW CASTERS: exemption semantics replayed on a CPU model of the composite shader', () => {
+  // cells: 1D row, [world, caster, caster, world]; box blur / flicker applied only to non-caster cells,
+  // caster taps never contribute.
+  const cells = [{ c: 10, ex: 0, obj: 0 }, { c: 100, ex: 1, obj: 1 }, { c: 100, ex: 1, obj: 1 }, { c: 10, ex: 0, obj: 0 }];
+  const out = (i, w) => {
+    if (cells[i].ex) return cells[i].c;
+    let acc = 0, used = 0;
+    for (const j of [i - 1, i + 1]) if (cells[j] && !cells[j].ex) { acc += w * cells[j].c; used += w; }
+    return acc + (1 - used) * cells[i].c;
+  };
+  for (const w of [0.25, 0.5]) { assert.equal(out(1, w), 100); assert.equal(out(2, w), 100); assert.equal(out(0, w), 10); assert.equal(out(3, w), 10); }
 });

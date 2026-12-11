@@ -101,6 +101,12 @@ function setPassthrough(on) {
 }
 setPassthrough(false);
 
+// Shadow-caster classification: geometry whose job is to cast the flashlight shadow (the monster, the hand
+// blocks) is registered here and is EXEMPT from FLICKER / PIXEL BLUR / EDGE BLUR (pixel mask g channel).
+// A future caster: registerShadowCaster(root[, isActive]) once; no shader / pipeline change needed.
+const shadowCasterRoots = [];
+function registerShadowCaster(root, isActive) { shadowCasterRoots.push({ root, isActive: isActive || null }); }
+
 // Controller grips — small markers so you can see your hands in VR mode.
 // Keyed by handedness so the flashlight can follow the right controller.
 const grips = new Map();
@@ -111,6 +117,7 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshStandardMaterial({ color: 0x333333 }),
   ));
   dolly.add(grip);
+  registerShadowCaster(grip);   // hand blocks: FX-exempt
   grip.addEventListener('connected', (e) => { grips.set(e.data.handedness, grip); });
   grip.addEventListener('disconnected', (e) => { grips.delete(e.data.handedness); });
 }
@@ -579,6 +586,7 @@ class Monster {
 const monster = new Monster();
 scene.add(monster.root);
 monster.root.visible = false;
+registerShadowCaster(monster.root, () => monsterOn);   // the main bad guy: FX-exempt
 
 // ───────────────────────────── room sensing ─────────────────────────────
 const room = new RoomSense(dolly);
@@ -828,10 +836,13 @@ const PIXEL_VERT = `
 //     object <-> world seam only, while transitions between cells of one class stay hard.
 //   Both blurs together: per tap the larger of the two weights, the cell keeps the remainder.
 //   Taps are clamped to this eye's rectangle so the two eyes never bleed into each other.
+//   SHADOW CASTERS (mask g = 1: the monster and the hand blocks, see registerShadowCaster) are EXEMPT from all
+//     three: their cells get no flicker, are output as their own sharp cell colour, and are never tapped by a
+//     neighbour's blur, so their silhouette stays steady and crisp. PIXEL SIZE itself still applies to them.
 //   f = 0, b = 0 and e = 0: the plain nearest copy, bit-identical to the PIXEL SIZE-only pass.
 const PIXEL_FRAG = `
   uniform sampler2D uTex;        // low-res world, NearestFilter: hard block edges
-  uniform sampler2D uMask;       // low-res object mask, same size: r = 1 object cell, 0 world cell
+  uniform sampler2D uMask;       // low-res object mask, same size: r = 1 object cell, 0 world cell; g = 1 shadow-caster (FX-exempt) cell
   uniform vec4 uRect;            // this eye's rectangle inside the low-res target (uv)
   uniform vec2 uTexSize;         // low-res target size in cells
   uniform float uFlicker;        // max black opacity per object cell, 0..1
@@ -847,9 +858,12 @@ const PIXEL_FRAG = `
   float isObj(vec2 q) {          // 1.0 when cell q shows a 3D object, 0.0 for world
     return step(0.5, texture2D(uMask, (q + 0.5) / uTexSize).r);
   }
+  float isEx(vec2 q) {           // 1.0 when cell q shows a shadow caster: exempt from every pixel FX
+    return step(0.5, texture2D(uMask, (q + 0.5) / uTexSize).g);
+  }
   vec4 flick(vec4 t, vec2 c) {   // black layer over OBJECT cells only
     if (uFlicker <= 0.0) return t;
-    float d = uFlicker * cellNoise(c) * isObj(c);
+    float d = uFlicker * cellNoise(c) * isObj(c) * (1.0 - isEx(c));
     return vec4(t.rgb * (1.0 - d), t.a + d * (1.0 - t.a));
   }
   vec3 kern(float f, float w) {  // overlap of a w-wide box centred at offset f in the cell with cells c-1, c, c+1 (sums to 1)
@@ -862,6 +876,10 @@ const PIXEL_FRAG = `
     vec2 c = floor(p);           // this fragment's cell
     if (uBlur <= 0.0 && uEdge <= 0.0) {
       gl_FragColor = flick(texture2D(uTex, vUv), c);   // already display-encoded by the world pass: copied as is
+      return;
+    }
+    if (isEx(c) > 0.5) {         // shadow caster: its own sharp cell colour, no FX
+      gl_FragColor = texture2D(uTex, vUv);
       return;
     }
     vec2 f = p - c;
@@ -880,7 +898,7 @@ const PIXEL_FRAG = `
         vec2 q = clamp(c + vec2(float(i) - 1.0, float(j) - 1.0), lo, hi);
         float w = bx[i] * by[j];
         if (uEdge > 0.0 && isObj(q) != mc) w = max(w, ex[i] * ey[j]);
-        if (w > 0.0) {
+        if (w > 0.0 && isEx(q) < 0.5) {   // exempt taps never bleed into a neighbour
           acc += w * flick(texture2D(uTex, (q + 0.5) / uTexSize), q);
           used += w;
         }
@@ -929,7 +947,7 @@ function adjustPixelSize(dir) {
   updateSettingsPanel();   // the loop reads pixelSize every frame: live
 }
 
-// OBJECT MASK pass (only while FLICKER or EDGE BLUR > 0): the room's occluder meshes (walls, planes,
+// OBJECT MASK pass (only while FLICKER, PIXEL BLUR or EDGE BLUR > 0): the room's occluder meshes (walls, planes,
 // scene-mesh pieces) plus the monster are mirrored into a tiny scene (same geometry, cached world
 // matrices, like the flashlight casters) and drawn depth-tested with flat colour into the low-res
 // mask target: 1 for an OBJECT (furniture-class per _isFurn, the exact classification the beam /
@@ -942,16 +960,16 @@ const PIXEL_MASK_VERT = `
   }
 `;
 const PIXEL_MASK_FRAG = `
-  uniform float uObj;
+  uniform vec2 uCls;   // r = object, g = shadow caster (FX-exempt)
   void main() {
-    gl_FragColor = vec4(uObj, 0.0, 0.0, 1.0);
+    gl_FragColor = vec4(uCls, 0.0, 1.0);
   }
 `;
-let pixelMaskRT = null, pixelMaskScene = null, pixelMaskWorldMat = null, pixelMaskObjMat = null;
+let pixelMaskRT = null, pixelMaskScene = null, pixelMaskWorldMat = null, pixelMaskObjMat = null, pixelMaskCasterMat = null;
 const pixelMaskProxies = new Map();   // source mesh -> mask proxy mesh
 let pixelMaskStamp = 0;
 const _maskClearColor = new THREE.Color();
-function _maskSync(src, isObj) {
+function _maskSync(src, isObj, isCaster) {
   if (!src.isMesh || !src.geometry) return;
   let m = pixelMaskProxies.get(src);
   if (!m) {
@@ -965,11 +983,11 @@ function _maskSync(src, isObj) {
   if (m.geometry !== src.geometry) m.geometry = src.geometry;
   m.userData.stamp = pixelMaskStamp;
   m.matrixWorld.copy(src.matrixWorld);
-  m.material = isObj ? pixelMaskObjMat : pixelMaskWorldMat;
+  m.material = isCaster ? pixelMaskCasterMat : isObj ? pixelMaskObjMat : pixelMaskWorldMat;
   m.visible = _worldVisible(src);
 }
 const _maskSyncRoom = (src) => _maskSync(src, _isFurn(src));
-const _maskSyncMonster = (src) => _maskSync(src, true);
+const _maskSyncCaster = (src) => _maskSync(src, true, true);
 const _maskSweep = (m, src) => {
   if (m.userData.stamp === pixelMaskStamp) return;
   pixelMaskScene.remove(m);
@@ -978,7 +996,10 @@ const _maskSweep = (m, src) => {
 function renderPixelMask(r, cam) {
   pixelMaskStamp++;
   if (room.occluderGroup) room.occluderGroup.traverse(_maskSyncRoom);
-  if (monsterOn && monster.root) monster.root.traverse(_maskSyncMonster);
+  for (let i = 0; i < shadowCasterRoots.length; i++) {
+    const sc = shadowCasterRoots[i];
+    if (!sc.isActive || sc.isActive()) sc.root.traverse(_maskSyncCaster);
+  }
   pixelMaskProxies.forEach(_maskSweep);
   r.setRenderTarget(pixelMaskRT);
   r.getClearColor(_maskClearColor);
@@ -1008,10 +1029,11 @@ function createPixelPass() {
   pixelMaskScene = new THREE.Scene();
   pixelMaskScene.matrixWorldAutoUpdate = false;   // proxies carry copied world matrices
   const maskMat = (v) => new THREE.ShaderMaterial({
-    uniforms: { uObj: { value: v } }, vertexShader: PIXEL_MASK_VERT, fragmentShader: PIXEL_MASK_FRAG, side: THREE.DoubleSide,
+    uniforms: { uCls: { value: v } }, vertexShader: PIXEL_MASK_VERT, fragmentShader: PIXEL_MASK_FRAG, side: THREE.DoubleSide,
   });
-  pixelMaskWorldMat = maskMat(0);
-  pixelMaskObjMat = maskMat(1);
+  pixelMaskWorldMat = maskMat(new THREE.Vector2(0, 0));
+  pixelMaskObjMat = maskMat(new THREE.Vector2(1, 0));
+  pixelMaskCasterMat = maskMat(new THREE.Vector2(1, 1));
 
   for (let i = 0; i < 2; i++) {
     pixelEyes[i] = new THREE.PerspectiveCamera();
@@ -1118,7 +1140,7 @@ function renderPixelWorld(r) {
   scene.matrixWorldAutoUpdate = false;   // the outer render just refreshed every world matrix
   r.render(scene, xr ? pixelCam : camera);
   scene.matrixWorldAutoUpdate = true;
-  if (pixelFlicker > 0 || edgeBlur > 0) renderPixelMask(r, xr ? pixelCam : camera);   // object cells for FLICKER / EDGE BLUR
+  if (pixelFlicker > 0 || pixelBlur > 0 || edgeBlur > 0) renderPixelMask(r, xr ? pixelCam : camera);   // object + caster cells for the pixel FX
   r.setRenderTarget(prevTarget);
   r.xr.enabled = xrEnabled;
   camera.layers.mask = MASK_PIXEL_FINAL;
