@@ -101,11 +101,13 @@ function setPassthrough(on) {
 }
 setPassthrough(false);
 
-// Shadow-caster classification: geometry whose job is to cast the flashlight shadow (the monster, the hand
-// blocks) is registered here and is EXEMPT from FLICKER / PIXEL BLUR / EDGE BLUR (pixel mask g channel).
-// A future caster: registerShadowCaster(root[, isActive]) once; no shader / pipeline change needed.
-const shadowCasterRoots = [];
-function registerShadowCaster(root, isActive) { shadowCasterRoots.push({ root, isActive: isActive || null }); }
+// Rendered-vs-caster classification: RENDERED content (the monster, the hand blocks) is registered here and is the
+// ONLY thing FLICKER / PIXEL BLUR / EDGE BLUR touch. Everything else (furniture-class occluders = strictly
+// shadow-casting / occlusion geometry) is a CASTER and EXEMPT (pixel mask g channel, see _maskSyncRoom).
+// Future rendered content: registerRendered(root[, isActive]) once; future occluder-only geometry just stays a
+// room occluder (_isFurn). No shader / pipeline change needed.
+const renderedRoots = [];
+function registerRendered(root, isActive) { renderedRoots.push({ root, isActive: isActive || null }); }
 
 // Controller grips — small markers so you can see your hands in VR mode.
 // Keyed by handedness so the flashlight can follow the right controller.
@@ -117,7 +119,7 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshStandardMaterial({ color: 0x333333 }),
   ));
   dolly.add(grip);
-  registerShadowCaster(grip);   // hand blocks: FX-exempt
+  registerRendered(grip);   // hand blocks: rendered, get the pixel FX
   grip.addEventListener('connected', (e) => { grips.set(e.data.handedness, grip); });
   grip.addEventListener('disconnected', (e) => { grips.delete(e.data.handedness); });
 }
@@ -586,7 +588,7 @@ class Monster {
 const monster = new Monster();
 scene.add(monster.root);
 monster.root.visible = false;
-registerShadowCaster(monster.root, () => monsterOn);   // the main bad guy: FX-exempt
+registerRendered(monster.root, () => monsterOn);   // the main bad guy: rendered, gets the pixel FX
 
 // ───────────────────────────── room sensing ─────────────────────────────
 const room = new RoomSense(dolly);
@@ -836,13 +838,14 @@ const PIXEL_VERT = `
 //     object <-> world seam only, while transitions between cells of one class stay hard.
 //   Both blurs together: per tap the larger of the two weights, the cell keeps the remainder.
 //   Taps are clamped to this eye's rectangle so the two eyes never bleed into each other.
-//   SHADOW CASTERS (mask g = 1: the monster and the hand blocks, see registerShadowCaster) are EXEMPT from all
+//   CASTERS (mask g = 1: furniture-class occluders, strictly shadow-casting geometry) are EXEMPT from all
 //     three: their cells get no flicker, are output as their own sharp cell colour, and are never tapped by a
-//     neighbour's blur, so their silhouette stays steady and crisp. PIXEL SIZE itself still applies to them.
+//     neighbour's blur, so they stay steady and crisp. Only RENDERED cells (the monster and the hand blocks,
+//     see registerRendered) receive FX. PIXEL SIZE itself still applies to everything.
 //   f = 0, b = 0 and e = 0: the plain nearest copy, bit-identical to the PIXEL SIZE-only pass.
 const PIXEL_FRAG = `
   uniform sampler2D uTex;        // low-res world, NearestFilter: hard block edges
-  uniform sampler2D uMask;       // low-res object mask, same size: r = 1 object cell, 0 world cell; g = 1 shadow-caster (FX-exempt) cell
+  uniform sampler2D uMask;       // low-res object mask, same size: r = 1 object cell, 0 world cell; g = 1 caster (furniture-class occluder, FX-exempt) cell
   uniform vec4 uRect;            // this eye's rectangle inside the low-res target (uv)
   uniform vec2 uTexSize;         // low-res target size in cells
   uniform float uFlicker;        // max black opacity per object cell, 0..1
@@ -858,7 +861,7 @@ const PIXEL_FRAG = `
   float isObj(vec2 q) {          // 1.0 when cell q shows a 3D object, 0.0 for world
     return step(0.5, texture2D(uMask, (q + 0.5) / uTexSize).r);
   }
-  float isEx(vec2 q) {           // 1.0 when cell q shows a shadow caster: exempt from every pixel FX
+  float isEx(vec2 q) {           // 1.0 when cell q shows a caster (furniture): exempt from every pixel FX
     return step(0.5, texture2D(uMask, (q + 0.5) / uTexSize).g);
   }
   vec4 flick(vec4 t, vec2 c) {   // black layer over OBJECT cells only
@@ -878,7 +881,7 @@ const PIXEL_FRAG = `
       gl_FragColor = flick(texture2D(uTex, vUv), c);   // already display-encoded by the world pass: copied as is
       return;
     }
-    if (isEx(c) > 0.5) {         // shadow caster: its own sharp cell colour, no FX
+    if (isEx(c) > 0.5) {         // caster (furniture): its own sharp cell colour, no FX
       gl_FragColor = texture2D(uTex, vUv);
       return;
     }
@@ -950,8 +953,9 @@ function adjustPixelSize(dir) {
 // OBJECT MASK pass (only while FLICKER, PIXEL BLUR or EDGE BLUR > 0): the room's occluder meshes (walls, planes,
 // scene-mesh pieces) plus the monster are mirrored into a tiny scene (same geometry, cached world
 // matrices, like the flashlight casters) and drawn depth-tested with flat colour into the low-res
-// mask target: 1 for an OBJECT (furniture-class per _isFurn, the exact classification the beam /
-// SHINE THRU systems use, or any monster mesh), 0 for world surfaces. Walls occlude objects behind
+// mask target: r = 1 for an OBJECT cell; g = 1 marks furniture-class occluders (per _isFurn, the exact
+// classification the beam / SHINE THRU systems use) as casters: FX-EXEMPT. Only the monster / hand blocks
+// (registerRendered) are r=1,g=0 = the cells the pixel FX touch. World surfaces are 0. Walls occlude objects behind
 // them; cells nothing draws on stay 0 (world). Independent of FLASHLIGHT MODE. Cost: one extra,
 // low-resolution, colour-flat draw of the occluder set per eye (no lighting, no stencil).
 const PIXEL_MASK_VERT = `
@@ -960,7 +964,7 @@ const PIXEL_MASK_VERT = `
   }
 `;
 const PIXEL_MASK_FRAG = `
-  uniform vec2 uCls;   // r = object, g = shadow caster (FX-exempt)
+  uniform vec2 uCls;   // r = object, g = caster/furniture (FX-exempt)
   void main() {
     gl_FragColor = vec4(uCls, 0.0, 1.0);
   }
@@ -969,7 +973,7 @@ let pixelMaskRT = null, pixelMaskScene = null, pixelMaskWorldMat = null, pixelMa
 const pixelMaskProxies = new Map();   // source mesh -> mask proxy mesh
 let pixelMaskStamp = 0;
 const _maskClearColor = new THREE.Color();
-function _maskSync(src, isObj, isCaster) {
+function _maskSync(src, isObj, isCaster) {   // isObj: rendered-or-furniture cell; isCaster: furniture, FX-exempt
   if (!src.isMesh || !src.geometry) return;
   let m = pixelMaskProxies.get(src);
   if (!m) {
@@ -986,8 +990,8 @@ function _maskSync(src, isObj, isCaster) {
   m.material = isCaster ? pixelMaskCasterMat : isObj ? pixelMaskObjMat : pixelMaskWorldMat;
   m.visible = _worldVisible(src);
 }
-const _maskSyncRoom = (src) => _maskSync(src, _isFurn(src));
-const _maskSyncCaster = (src) => _maskSync(src, true, true);
+const _maskSyncRoom = (src) => { const f = _isFurn(src); _maskSync(src, f, f); };   // furniture: caster, exempt
+const _maskSyncRendered = (src) => _maskSync(src, true, false);   // monster / hand blocks: get the FX
 const _maskSweep = (m, src) => {
   if (m.userData.stamp === pixelMaskStamp) return;
   pixelMaskScene.remove(m);
@@ -996,9 +1000,9 @@ const _maskSweep = (m, src) => {
 function renderPixelMask(r, cam) {
   pixelMaskStamp++;
   if (room.occluderGroup) room.occluderGroup.traverse(_maskSyncRoom);
-  for (let i = 0; i < shadowCasterRoots.length; i++) {
-    const sc = shadowCasterRoots[i];
-    if (!sc.isActive || sc.isActive()) sc.root.traverse(_maskSyncCaster);
+  for (let i = 0; i < renderedRoots.length; i++) {
+    const sc = renderedRoots[i];
+    if (!sc.isActive || sc.isActive()) sc.root.traverse(_maskSyncRendered);
   }
   pixelMaskProxies.forEach(_maskSweep);
   r.setRenderTarget(pixelMaskRT);

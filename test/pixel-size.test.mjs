@@ -109,31 +109,39 @@ test('FLICKER / PIXEL BLUR / EDGE BLUR rows 19-21: keyboard + stick handlers, de
   assert.ok(main.includes('if (pixelFlicker > 0 || pixelBlur > 0 || edgeBlur > 0) renderPixelMask('), 'mask pass skipped when nothing reads it');
 });
 
-test('SHADOW CASTERS (monster + hand blocks) are exempt from FLICKER / PIXEL BLUR / EDGE BLUR', () => {
+test('RENDERED set (monster + hand blocks) is the only FX target; furniture-class casters are exempt', () => {
   const frag = main.match(/const PIXEL_FRAG = `([\s\S]*?)`;/)[1];
-  // one general registry; monster and grips are registered, mask pass walks the registry
-  assert.ok(/function registerShadowCaster\(root, isActive\)/.test(main));
-  assert.ok(main.includes('registerShadowCaster(grip);') && main.includes('registerShadowCaster(monster.root, () => monsterOn);'));
-  assert.ok(/shadowCasterRoots\[i\][\s\S]{0,120}traverse\(_maskSyncCaster\)/.test(main));
-  assert.ok(main.includes('pixelMaskCasterMat = maskMat(new THREE.Vector2(1, 1));'), 'caster class lives in the same single mask target (g channel)');
+  // one general registry of RENDERED content; monster and grips registered, mask pass walks the registry
+  assert.ok(/function registerRendered\(root, isActive\)/.test(main));
+  assert.ok(main.includes('registerRendered(grip);') && main.includes('registerRendered(monster.root, () => monsterOn);'));
+  assert.ok(!/registerShadowCaster/.test(main), 'inverted shadow76 registry is gone');
+  assert.ok(/renderedRoots\[i\][\s\S]{0,120}traverse\(_maskSyncRendered\)/.test(main));
+  assert.ok(main.includes('_maskSyncRoom = (src) => { const f = _isFurn(src); _maskSync(src, f, f); }'), 'furniture-class occluders are the exempt casters');
+  assert.ok(main.includes('_maskSyncRendered = (src) => _maskSync(src, true, false)'), 'monster/hand blocks: object, NOT exempt');
+  assert.ok(main.includes('pixelMaskCasterMat = maskMat(new THREE.Vector2(1, 1));') && main.includes('pixelMaskObjMat = maskMat(new THREE.Vector2(1, 0));'));
   assert.equal((main.match(/pixelMaskRT = new THREE\.WebGLRenderTarget/g) || []).length, 1, 'still one mask target');
-  // shader: exempt cell short-circuits before any blur; exempt taps never contribute; flicker excludes casters
+  // shader: exempt (furniture) cell short-circuits before any blur; exempt taps never contribute; flicker excludes them
   assert.ok(/if \(isEx\(c\) > 0\.5\) \{[^}]*gl_FragColor = texture2D\(uTex, vUv\);\s*return;/.test(frag));
   assert.ok(/w > 0\.0 && isEx\(q\) < 0\.5/.test(frag));
   assert.ok(/uBlur <= 0\.0 && uEdge <= 0\.0\) \{\s*gl_FragColor = flick\(texture2D\(uTex, vUv\), c\);/.test(frag), 'zero FX path unchanged');
-  // flashlight pipeline untouched by the registry: casters of the shadow passes still come from _syncProxy
-  assert.ok(main.includes('monster.root.traverse(_syncProxy)'));
+  assert.ok(main.includes('monster.root.traverse(_syncProxy)'), 'flashlight shadow casters untouched');
 });
 
-test('SHADOW CASTERS: exemption semantics replayed on a CPU model of the composite shader', () => {
-  // cells: 1D row, [world, caster, caster, world]; box blur / flicker applied only to non-caster cells,
-  // caster taps never contribute.
-  const cells = [{ c: 10, ex: 0, obj: 0 }, { c: 100, ex: 1, obj: 1 }, { c: 100, ex: 1, obj: 1 }, { c: 10, ex: 0, obj: 0 }];
-  const out = (i, w) => {
+test('exemption semantics replayed on a CPU model: furniture cells exempt, monster/hand cells get FX', () => {
+  // 1D row: [world, monster, hand, furniture, furniture, world]
+  const cells = [{ c: 10, ex: 0, obj: 0 }, { c: 50, ex: 0, obj: 1 }, { c: 60, ex: 0, obj: 1 },
+    { c: 100, ex: 1, obj: 1 }, { c: 100, ex: 1, obj: 1 }, { c: 10, ex: 0, obj: 0 }];
+  const w = 0.25;
+  const out = (i) => {
     if (cells[i].ex) return cells[i].c;
     let acc = 0, used = 0;
     for (const j of [i - 1, i + 1]) if (cells[j] && !cells[j].ex) { acc += w * cells[j].c; used += w; }
     return acc + (1 - used) * cells[i].c;
   };
-  for (const w of [0.25, 0.5]) { assert.equal(out(1, w), 100); assert.equal(out(2, w), 100); assert.equal(out(0, w), 10); assert.equal(out(3, w), 10); }
+  assert.equal(out(3), 100); assert.equal(out(4), 100);      // furniture untouched
+  assert.notEqual(out(1), 50); assert.notEqual(out(2), 60);  // rendered cells blur, and never pick up furniture
+  assert.equal(out(2), 0.25 * 50 + 0.75 * 60);               // hand cell: only the monster neighbour mixed in, not furniture
+  const flick = (i, d) => cells[i].obj * (1 - cells[i].ex) * d;
+  assert.equal(flick(3, 0.5), 0); assert.equal(flick(4, 0.5), 0);
+  assert.ok(flick(1, 0.5) > 0 && flick(2, 0.5) > 0);
 });
