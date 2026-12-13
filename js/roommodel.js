@@ -27,6 +27,18 @@ const FURNITURE_MESH_SKIP = new Set([...DOOR_LABELS, 'floor', 'ceiling', 'wall',
 export const DOOR_SIDE = 0.1;    // m of jamb/trim either side of a door frame that also counts as doorway
 export const DOOR_TOP = 0.05;    // m above the frame top
 export const REBUILD_INTERVAL = 0.5;   // s — at most this often while the scan keeps changing
+export const POSE_BUDGET = 4;           // known planes whose pose is re-polled per frame (round-robin)
+
+/**
+ * Time-slice for the per-plane pose poll: slot `i` of `n` unchanged planes is due on frame `tick` iff
+ * i ≡ tick (mod stride), stride = ceil(n / budget). Every plane is polled once per `stride` frames,
+ * about `budget` per frame, never a burst; n <= budget polls everything each frame (small scans unchanged).
+ */
+export function poseDue(i, tick, n, budget = POSE_BUDGET) {
+  if (!(n > budget)) return true;
+  const stride = Math.ceil(n / budget);
+  return i % stride === tick % stride;
+}
 
 // ───────────── frame access (guarded) ─────────────
 
@@ -587,6 +599,18 @@ function sameMesh(rec, mesh, label, m) {
 
 const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02;
 
+// Records whose key left `set`, removed from `map` and returned (null if none). Map.forEach with a
+// module-level callback: `for (const [k, v] of map)` allocates per element, every XR frame.
+let _gSet = null, _gMap = null, _gOut = null;
+function _gone(rec, key) { if (!_gSet.has(key)) { (_gOut ||= []).push(rec); _gMap.delete(key); } }
+function takeGone(map, set) {
+  _gSet = set; _gMap = map; _gOut = null;
+  map.forEach(_gone);
+  const out = _gOut;
+  _gSet = _gMap = _gOut = null;
+  return out;
+}
+
 // ───────────── the model ─────────────
 export class RoomModel {
   /** hooks: { planeAdded(rec), planeRemoved(rec) } — for visualization. */
@@ -646,9 +670,13 @@ export class RoomModel {
       // Planes that left the set. If the runtime re-issued one as a new XRPlane with
       // bit-identical data this frame, its record is carried over (see below); the rest
       // are dropped after the scan, exactly as before.
-      let gone = null;
-      for (const [key, rec] of this.planes) if (!set.has(key)) { (gone ||= []).push(rec); this.planes.delete(key); }
+      let gone = takeGone(this.planes, set);
+      let slot = 0;
       for (const plane of set) {
+        // Known plane, polygon unchanged: its pose is re-polled on a budgeted round-robin, not every
+        // frame (each getPose allocates an XRPose + transform + matrix: steady garbage → GC stutter).
+        const known = this.planes.get(plane);
+        if (known && known.changed === plane.lastChangedTime && !poseDue(slot++, d.framesRead, d.planesInFrame, POSE_BUDGET)) continue;
         const space = planeSpace(plane);
         const pose = space && frame.getPose(space, refSpace);
         if (!pose) { d.poseMisses++; continue; }
@@ -680,8 +708,7 @@ export class RoomModel {
         d.meshModuleActive = !!meshes;
         d.meshesInFrame = meshes ? meshes.size ?? [...meshes].length : 0;
         if (meshes) {
-          let gone = null;   // as for planes: identical re-issued meshes keep their record (and caches)
-          for (const [key, rec] of this.meshes) if (!meshes.has(key)) { (gone ||= []).push(rec); this.meshes.delete(key); }
+          let gone = takeGone(this.meshes, meshes);   // as for planes: identical re-issued meshes keep their record (and caches)
           for (const mesh of meshes) {
             const rec = this.meshes.get(mesh);
             if (rec && rec.changed === mesh.lastChangedTime) continue;

@@ -1684,6 +1684,14 @@ function loop(time, frame) {
   const dt = Math.min(clock.getDelta(), 0.05);
   stateTime += dt;
 
+  // Pull this frame's HMD pose into `camera` FIRST (three.js otherwise does it inside render()):
+  // room sensing (nav rebuild centre), locomotion and the monster all use the current head position.
+  if (renderer.xr.isPresenting) {
+    dolly.updateMatrixWorld(true);
+    renderer.xr.updateCamera(camera);
+  }
+
+
   // Room sensing: pull detected planes/meshes, rebuild the nav grid when they change.
   if (frame && renderer.xr.isPresenting && !window.__fakeXR) {
     xrTime += dt;
@@ -1698,13 +1706,6 @@ function loop(time, frame) {
   if (room.source !== 'none') {
     camera.getWorldPosition(_v);
     room.update(dt, toRoom(_v, _hL));
-  }
-
-  // Pull this frame's HMD pose into `camera` now (three.js otherwise does it inside
-  // render()), so locomotion and the monster use the current head position.
-  if (renderer.xr.isPresenting) {
-    dolly.updateMatrixWorld(true);
-    renderer.xr.updateCamera(camera);
   }
 
   const inp = readInput(dt);
@@ -2720,13 +2721,26 @@ function _syncFloorProxies() {
       _syncProxy(f.mesh);
     }
   }
-  for (const [rec, f] of floorSources) {
-    if (f.stamp === proxyStamp) continue;
-    f.mesh.geometry.dispose();
-    floorSources.delete(rec);              // its proxy is dropped by the stale sweep
-  }
+  floorSources.forEach(_sweepFloor);
 }
 
+// Map.forEach with module-level callbacks: `for (const [k, v] of map)` allocates an entry array and an
+// iterator result per element, every frame (steady garbage → periodic GC stutter).
+function _sweepProxy(p, src) {
+  if (p.stamp === proxyStamp) return;
+  spotGroup.remove(p.recv);
+  casterScene.remove(p.cast);
+  beamCasterScene.remove(p.bcast);
+  lightProxies.delete(src);
+}
+function _hideFurnRecv(p, src) {
+  if (p.recv.visible && src.userData.__furn === true) { p.recv.visible = false; _thruHidden.push(p.recv); }
+}
+function _sweepFloor(f, rec) {
+  if (f.stamp === proxyStamp) return;
+  f.mesh.geometry.dispose();
+  floorSources.delete(rec);              // its proxy is dropped by the stale sweep
+}
 const _lightConeChange = coneOnChange();        // LIGHT DIAMETER cone, recomputed only when the slider moves
 const _innerLightConeChange = coneOnChange();   // INNER LIGHT DIAMETER cone, likewise
 function renderFlashlightShadow(r) {
@@ -2761,13 +2775,7 @@ function renderFlashlightShadow(r) {
   if (room.occluderGroup) room.occluderGroup.traverse(_syncProxy);
   _syncFloorProxies();
   if (monsterOn && monster.root) monster.root.traverse(_syncProxy);   // MONSTER OFF: no proxies, no per-frame traverse
-  for (const [src, p] of lightProxies) {
-    if (p.stamp === proxyStamp) continue;
-    spotGroup.remove(p.recv);
-    casterScene.remove(p.cast);
-    beamCasterScene.remove(p.bcast);
-    lightProxies.delete(src);
-  }
+  lightProxies.forEach(_sweepProxy);
 
   // 3. Depth pass (once per frame, not per eye; XR camera override off for it).
   const xrEnabled = r.xr.enabled;
@@ -2819,9 +2827,7 @@ function renderFlashlightShadow(r) {
     // SHINE THRU FURNITURE: hide furniture receivers in the visibility pass —
     // the surface behind them fills their pixels, so they inherit its light.
     if (flashThruFurniture) {
-      for (const [src, p] of lightProxies) {
-        if (p.recv.visible && src.userData.__furn === true) { p.recv.visible = false; _thruHidden.push(p.recv); }
-      }
+      lightProxies.forEach(_hideFurnRecv);
     }
     spotGroup.visible = true;
     r.setRenderTarget(visRT);
