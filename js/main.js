@@ -1508,12 +1508,23 @@ const toRoom = (world, out) => roomSpace().worldToLocal(out.copy(world));
 const fromRoom = (local) => roomSpace().localToWorld(local);
 const roomYaw = () => _yawEuler.setFromQuaternion(roomSpace().getWorldQuaternion(_q), 'YXZ').y;
 let stuckTime = 0;
+let navSeen = 0;           // nav.version the monster's position was last validated against
+let staleHold = 0;         // s a spawn/relocation has waited on a pending rebuild (capped: scans can change constantly)
+let relocPending = false;  // a scan change left him inside geometry: relocate at the first unseen window
 
 // Put the monster at room-space (x,z), standing on the detected floor.
 function placeMonster(x, z, faceX, faceZ) {
-  _mL.set(x, room.floorAt(x, z), z);
+  const y = room.floorAt(x, z);
+  _mL.set(x, Number.isFinite(y) ? y : room.model.floorY || 0, z);
   monster.root.position.copy(fromRoom(_mL));
   monster.root.rotation.y = Math.atan2(faceX - x, faceZ - z) + roomYaw();
+}
+
+// True while the scan changed but its grid hasn't been rebuilt yet (≤ REBUILD_INTERVAL): placing now
+// would validate against the old scan. Gives up after 1 s so a constantly-changing scan can't stall it.
+function gridStale(dt) {
+  if (!room.model.dirty) { staleHold = 0; return false; }
+  return (staleHold += dt) < 1;
 }
 
 function spawnMonster(dist) {
@@ -1528,7 +1539,15 @@ function spawnMonster(dist) {
     if (p) {
       placeMonster(p.x, p.z, _hL.x, _hL.z);
       monster.root.visible = true;
-      stuckTime = 0;
+      stuckTime = 0; relocPending = false;
+      return;
+    }
+    // Grid is fine but the player's spot is unreachable: still land on walkable mapped floor.
+    const k = nav.nearestFreeCell(_hL.x - _fL.x * dist, _hL.z - _fL.z * dist, dist);
+    if (k >= 0) {
+      placeMonster(nav.centerX(k), nav.centerZ(k), _hL.x, _hL.z);
+      monster.root.visible = true;
+      stuckTime = 0; relocPending = false;
       return;
     }
   }
@@ -1536,7 +1555,7 @@ function spawnMonster(dist) {
   _v.set(-_fL.x, 0, -_fL.z).applyAxisAngle(UP, rand(-0.7, 0.7));
   placeMonster(_hL.x + _v.x * dist, _hL.z + _v.z * dist, _hL.x, _hL.z);
   monster.root.visible = true;
-  stuckTime = 0;
+  stuckTime = 0; relocPending = false;
 }
 
 function startRound() {
@@ -1582,9 +1601,14 @@ function updateMonster(dt) {
   const looking = _v.dot(headFwd) > 0.2;
 
   // Leash (open space only): if you've outrun it and aren't looking, it's suddenly behind you again.
-  if (!nav.ok && dist > CFG.leashDistance && !looking) { spawnMonster(CFG.spawnDistance + 1); return; }
+  // (Not after a scan swap emptied the grid: nav.version > 0 in XR → wait for the next grid.)
+  if (!nav.ok && (room.source !== 'xr' || nav.version === 0) && dist > CFG.leashDistance && !looking) { spawnMonster(CFG.spawnDistance + 1); return; }
   // Stuck behind something with no route for a while → reappear somewhere that does have one.
-  if (nav.ok && stuckTime > CFG.stuckRespawn && !looking) { spawnMonster(CFG.spawnDistance); return; }
+  // Scan changed under him: if his spot is now solid / outside the floor, relocate once unseen.
+  // Never against a stale grid: a pending rebuild re-validates on landing (navSeen).
+  if (nav.ok && nav.version !== navSeen) { navSeen = nav.version; relocPending = !nav.passable(_mL.x, _mL.z); }
+  if (relocPending && nav.passable(_mL.x, _mL.z)) relocPending = false;   // he walked out himself
+  if (nav.ok && (stuckTime > CFG.stuckRespawn || relocPending) && !looking && !gridStale(dt)) { spawnMonster(CFG.spawnDistance); return; }
 
   // Lurches: random bursts of speed, more likely as the round goes on.
   if (lurchTime > 0) lurchTime -= dt;
@@ -1691,7 +1715,7 @@ function loop(time, frame) {
     updateHead();
 
     updateFlashlightPosition();
-    if (monsterOn && needSpawn && (room.source !== 'xr' || room.nav.ok || xrTime > 1.5)) {
+    if (monsterOn && needSpawn && (room.source !== 'xr' || ((room.nav.ok || xrTime > 1.5) && !gridStale(dt)))) {
       needSpawn = false;
       spawnMonster(CFG.spawnDistance);
       hud.show('IT KNOWS', 'you are here', room.summary(), { panel: false, duration: 3 });
