@@ -108,11 +108,11 @@ setPassthrough(false);
 // room occluder (_isFurn). No shader / pipeline change needed.
 const renderedRoots = [];
 function registerRendered(root, isActive) { renderedRoots.push({ root, isActive: isActive || null }); }
-// Rendered content is drawn BEFORE the room's depth-only occluders (renderOrder -100, room.js _addOcc), so the
-// real-world depth mask never hides it: scene-mesh blocks / planes in front of the monster or a hand block do not
-// cover it. (The occluders still write depth afterwards for everything drawn later: beam, overlays.)
-const RENDER_BEFORE_OCCLUDERS = -200;
-function drawBeforeOccluders(root) { root.traverse((o) => { if (o.isMesh) o.renderOrder = RENDER_BEFORE_OCCLUDERS; }); }
+// Draw bands (room.js _addOcc): hand blocks (-400) draw before ALL depth-only occluders, so nothing covers them.
+// The monster (-200) draws after the room-scale MAP mesh (-300, hides him) but before small object BLOCKS (-100,
+// never cover him). (Occluders still write depth afterwards for everything drawn later: beam, overlays.)
+const ORDER_HANDS = -400, ORDER_MONSTER = -200;
+function setRenderOrder(root, order) { root.traverse((o) => { if (o.isMesh) o.renderOrder = order; }); }
 
 // Controller grips — small markers so you can see your hands in VR mode.
 // Keyed by handedness so the flashlight can follow the right controller.
@@ -124,7 +124,7 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshStandardMaterial({ color: 0x333333 }),
   ));
   dolly.add(grip);
-  drawBeforeOccluders(grip);
+  setRenderOrder(grip, ORDER_HANDS);
   registerRendered(grip);   // hand blocks: rendered, get the pixel FX
   grip.addEventListener('connected', (e) => { grips.set(e.data.handedness, grip); });
   grip.addEventListener('disconnected', (e) => { grips.delete(e.data.handedness); });
@@ -417,7 +417,7 @@ function distort(geo, amount) {
 class Monster {
   constructor() {
     const skin = new THREE.MeshStandardMaterial({
-      color: 0x0b0b0d, roughness: 0.95, metalness: 0, flatShading: true, emissive: 0x060000,
+      color: 0x0b0b0d, roughness: 0.95, metalness: 0, flatShading: true,
     });
     const limb = (len, rTop, rBot, seg = 6) => {
       const g = new THREE.CylinderGeometry(rTop, rBot, len, seg, 4);
@@ -517,10 +517,6 @@ class Monster {
     this.face.position.set(0, 0.15, 0.12);
     this.head.add(this.face);
 
-    const glow = new THREE.PointLight(0xff2200, 0.8, 2.5);
-    glow.position.set(0, 0.15, 0.25);
-    this.head.add(glow);
-
     // Arms — too long, asymmetric, hands with spindly fingers.
     this.arms = [];
     for (const side of [-1, 1]) {
@@ -606,7 +602,7 @@ class Monster {
 const monster = new Monster();
 scene.add(monster.root);
 monster.root.visible = false;
-drawBeforeOccluders(monster.root);
+setRenderOrder(monster.root, ORDER_MONSTER);
 registerRendered(monster.root, () => monsterOn);   // the main bad guy: rendered, gets the pixel FX
 
 // ───────────────────────────── room sensing ─────────────────────────────

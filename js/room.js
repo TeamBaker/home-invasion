@@ -40,6 +40,12 @@ const OCCLUDER_MAT = new THREE.MeshBasicMaterial({
   polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 4,
 });
 
+// Occluder size class: bounding-box diagonal (m) at/above which a depth-only occluder is the room-scale MAP mesh
+// (whole-room / wall quads: hides the monster); smaller ones are object BLOCKS (never hide him). Draw bands:
+// hands -400 < map -300 < monster -200 < blocks -100 (main.js ORDER_*).
+export const MAP_OCC_DIAG = 3;
+const _bb = new THREE.Box3(), _bbSize = new THREE.Vector3(), _bbM = new THREE.Matrix4();
+
 export class RoomSense {
   constructor(parent) {
     this.group = new THREE.Group();
@@ -263,9 +269,12 @@ export class RoomSense {
 
   _addOcc(geo, matrix, target) {
     const m = new THREE.Mesh(geo, OCCLUDER_MAT);
-    m.renderOrder = -100;           // opaque pass, before the monster and everything else
     m.matrixAutoUpdate = false;
     m.matrix.fromArray(matrix);
+    geo.computeBoundingBox();
+    _bb.copy(geo.boundingBox).applyMatrix4(_bbM.fromArray(matrix));
+    const map = _bb.getSize(_bbSize).length() >= MAP_OCC_DIAG;
+    m.renderOrder = map ? -300 : -100;   // map mesh: before the monster (hides him); blocks: after him
     (target || this.occluderGroup).add(m);
     return m;
   }
