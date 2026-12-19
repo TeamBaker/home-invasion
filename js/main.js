@@ -39,7 +39,7 @@ const CFG = {
   lurchMul: 2.3,
   catchDistance: 0.5,      // horizontal metres HMD ↔ monster
   spawnDistance: 6,
-  leashDistance: 14,       // farther than this + out of view = it relocates behind you
+  leashDistance: 14,       // farther than this + out of view = it relocates elsewhere in the house
   stride: 0.7,             // metres per footstep
   stuckRespawn: 6,         // s without progress (and out of view) → relocate to a reachable spot
   roomCaptureDelay: 3,     // s with no scan data before asking Quest to run room setup
@@ -108,6 +108,11 @@ setPassthrough(false);
 // room occluder (_isFurn). No shader / pipeline change needed.
 const renderedRoots = [];
 function registerRendered(root, isActive) { renderedRoots.push({ root, isActive: isActive || null }); }
+// Draw bands (room.js _addOcc): hand blocks (-400) draw before ALL depth-only occluders, so nothing covers them.
+// The monster (-200) draws after the room-scale MAP mesh (-300, hides him) but before small object BLOCKS (-100,
+// never cover him). (Occluders still write depth afterwards for everything drawn later: beam, overlays.)
+const ORDER_HANDS = -400, ORDER_MONSTER = -200;
+function setRenderOrder(root, order) { root.traverse((o) => { if (o.isMesh) o.renderOrder = order; }); }
 
 // Controller grips — small markers so you can see your hands in VR mode.
 // Keyed by handedness so the flashlight can follow the right controller.
@@ -119,6 +124,7 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshStandardMaterial({ color: 0x333333 }),
   ));
   dolly.add(grip);
+  setRenderOrder(grip, ORDER_HANDS);
   registerRendered(grip);   // hand blocks: rendered, get the pixel FX
   grip.addEventListener('connected', (e) => { grips.set(e.data.handedness, grip); });
   grip.addEventListener('disconnected', (e) => { grips.delete(e.data.handedness); });
@@ -180,7 +186,7 @@ const hud = (() => {
   };
 })();
 
-// Red "blood" vignette sphere around the head: pulses with proximity, floods on death.
+// Red "blood" vignette sphere around the head: floods on the death scare only (no proximity pulse).
 const bloodMat = new THREE.MeshBasicMaterial({
   color: 0x8a0000, transparent: true, opacity: 0,
   side: THREE.BackSide, depthTest: false, depthWrite: false,
@@ -411,7 +417,7 @@ function distort(geo, amount) {
 class Monster {
   constructor() {
     const skin = new THREE.MeshStandardMaterial({
-      color: 0x0b0b0d, roughness: 0.95, metalness: 0, flatShading: true, emissive: 0x060000,
+      color: 0x0b0b0d, roughness: 0.95, metalness: 0, flatShading: true,
     });
     const limb = (len, rTop, rBot, seg = 6) => {
       const g = new THREE.CylinderGeometry(rTop, rBot, len, seg, 4);
@@ -480,10 +486,22 @@ class Monster {
     skullMesh.position.y = 0.13;
     this.head.add(skullMesh);
 
-    // Mismatched glowing eyes.
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfff0cc });
+    // Mismatched human eyes: procedural sclera / iris / pupil texture, lit like skin (no emissive, no glow).
+    const eyeTex = (() => {
+      const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+      const g = c.getContext('2d');
+      g.fillStyle = '#e4ddd2'; g.fillRect(0, 0, 256, 128);                       // sclera
+      g.strokeStyle = 'rgba(150,40,35,0.35)'; g.lineWidth = 1;                    // faint veins
+      for (let i = 0; i < 14; i++) { const a = i / 14 * 6.283, cx = 64 + 40 * Math.cos(a), cy = 64 + 40 * Math.sin(a); g.beginPath(); g.moveTo(cx, cy); g.lineTo(64 + 18 * Math.cos(a + 0.1), 64 + 18 * Math.sin(a + 0.1)); g.stroke(); }
+      const ring = g.createRadialGradient(64, 64, 8, 64, 64, 27);                // iris (front of sphere = u 0.25)
+      ring.addColorStop(0, '#6b4a22'); ring.addColorStop(0.7, '#4a3016'); ring.addColorStop(1, '#1e140a');
+      g.fillStyle = ring; g.beginPath(); g.arc(64, 64, 27, 0, 6.283); g.fill();
+      g.fillStyle = '#050403'; g.beginPath(); g.arc(64, 64, 11, 0, 6.283); g.fill();   // pupil
+      const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+    })();
+    const eyeMat = new THREE.MeshStandardMaterial({ map: eyeTex, roughness: 0.25, metalness: 0 });
     for (const [x, r] of [[-0.045, 0.024], [0.05, 0.015]]) {
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(r, 8, 6), eyeMat);
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), eyeMat);
       eye.position.set(x, 0.17 + (x > 0 ? -0.012 : 0), 0.105);
       this.head.add(eye);
     }
@@ -498,10 +516,6 @@ class Monster {
     this.face = new THREE.Object3D();
     this.face.position.set(0, 0.15, 0.12);
     this.head.add(this.face);
-
-    const glow = new THREE.PointLight(0xff2200, 0.8, 2.5);
-    glow.position.set(0, 0.15, 0.25);
-    this.head.add(glow);
 
     // Arms — too long, asymmetric, hands with spindly fingers.
     this.arms = [];
@@ -588,6 +602,7 @@ class Monster {
 const monster = new Monster();
 scene.add(monster.root);
 monster.root.visible = false;
+setRenderOrder(monster.root, ORDER_MONSTER);
 registerRendered(monster.root, () => monsterOn);   // the main bad guy: rendered, gets the pixel FX
 
 // ───────────────────────────── room sensing ─────────────────────────────
@@ -1543,7 +1558,8 @@ function spawnMonster(dist) {
       return;
     }
     // Grid is fine but the player's spot is unreachable: still land on walkable mapped floor.
-    const k = nav.nearestFreeCell(_hL.x - _fL.x * dist, _hL.z - _fL.z * dist, dist);
+    const ang = Math.random() * Math.PI * 2;
+    const k = nav.nearestFreeCell(_hL.x + Math.cos(ang) * dist, _hL.z + Math.sin(ang) * dist, dist);
     if (k >= 0) {
       placeMonster(nav.centerX(k), nav.centerZ(k), _hL.x, _hL.z);
       monster.root.visible = true;
@@ -1551,8 +1567,8 @@ function spawnMonster(dist) {
       return;
     }
   }
-  // No room data (or nowhere reachable): behind you, slightly off-axis.
-  _v.set(-_fL.x, 0, -_fL.z).applyAxisAngle(UP, rand(-0.7, 0.7));
+  // No room data (or nowhere reachable): a random direction (no behind-you bias).
+  _v.set(1, 0, 0).applyAxisAngle(UP, rand(0, Math.PI * 2));
   placeMonster(_hL.x + _v.x * dist, _hL.z + _v.z * dist, _hL.x, _hL.z);
   monster.root.visible = true;
   stuckTime = 0; relocPending = false;
@@ -1600,7 +1616,7 @@ function updateMonster(dt) {
   _v.set(monster.root.position.x - headPos.x, 0, monster.root.position.z - headPos.z).normalize();
   const looking = _v.dot(headFwd) > 0.2;
 
-  // Leash (open space only): if you've outrun it and aren't looking, it's suddenly behind you again.
+  // Leash (open space only): if you've outrun it and aren't looking, it reappears at a random reachable spot.
   // (Not after a scan swap emptied the grid: nav.version > 0 in XR → wait for the next grid.)
   if (!nav.ok && (room.source !== 'xr' || nav.version === 0) && dist > CFG.leashDistance && !looking) { spawnMonster(CFG.spawnDistance + 1); return; }
   // Stuck behind something with no route for a while → reappear somewhere that does have one.
@@ -1652,8 +1668,6 @@ function updateMonster(dt) {
 
   const tension = clamp(1 - (dist - 0.8) / 7, 0, 1);
   audio.setTension(tension, dt);
-  const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.001 * (3 + tension * 8));
-  bloodMat.opacity = tension > 0.55 ? (tension - 0.55) * 0.55 * (0.6 + 0.4 * pulse) : 0;
 }
 
 function updateScare(dt) {
