@@ -414,10 +414,13 @@ function distort(geo, amount) {
   return geo;
 }
 
+const MON_TOP_LIGHT = 0.4, MON_SIDE_LIGHT = 0.15;   // owner's natural-light numbers: from above 40%, from the sides 15% (light intensities)
+const MON_SKIN = 0x4a2814;                           // dark, murky greenish red (red base, olive undertone)
+
 class Monster {
   constructor() {
     const skin = new THREE.MeshStandardMaterial({
-      color: 0x0b0b0d, roughness: 0.95, metalness: 0, flatShading: true,
+      color: MON_SKIN, roughness: 0.95, metalness: 0, flatShading: true,
     });
     const limb = (len, rTop, rBot, seg = 6) => {
       const g = new THREE.CylinderGeometry(rTop, rBot, len, seg, 4);
@@ -429,6 +432,14 @@ class Monster {
     this.root = new THREE.Group();
     this.body = new THREE.Group();
     this.root.add(this.body);
+    // Natural-light rig, parented so it travels with him (invisible root => lights skipped). Lights + targets live in root space.
+    this.rig = [[MON_TOP_LIGHT, 0, 3, 0], [MON_SIDE_LIGHT, -3, 1, 0], [MON_SIDE_LIGHT, 3, 1, 0]].map(([k, x, y, z]) => {
+      const l = new THREE.DirectionalLight(0xffffff, k);
+      l.position.set(x, y, z);
+      l.target.position.set(0, 1, 0);
+      this.root.add(l, l.target);
+      return l;
+    });
     this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit his slim nav body (0.12 m radius)
 
     const hipY = 1.24;
