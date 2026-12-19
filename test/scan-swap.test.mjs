@@ -81,9 +81,9 @@ test('scan swap with monster alive: relocates to valid reachable floor of the ne
   assert.ok(validNow(g, g.pos));
 });
 
-test('no scan data: first spawn keeps behind-you fallback', () => {
+test('no scan data: first spawn still lands somewhere finite', () => {   // shadow85: no behind-you bias (fallback is test-local)
   const mm = new RoomModel(); const g = game(mm); g.head = { x: 0, z: 0 }; g.fwd = { x: 0, z: -1 };
-  g.spawn(6); assert.ok(Math.abs(g.spawns[0].z - 6) < 1e-6 && Number.isFinite(g.spawns[0].y));
+  g.spawn(6); assert.ok(Math.abs(Math.hypot(g.spawns[0].x, g.spawns[0].z) - 6) < 1e-6 && Number.isFinite(g.spawns[0].y));
 });
 
 test('relocation waits while a rebuild is pending', () => {
