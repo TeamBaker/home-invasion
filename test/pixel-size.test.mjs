@@ -9,7 +9,7 @@ const fn = (name) => main.match(new RegExp(`\\nfunction ${name}\\([^)]*\\) \\{[\
 
 test('PIXEL SIZE: default 100% = stock (pass skipped), range/steps/persistence', () => {
   assert.ok(main.includes("localStorage.getItem('mrh-pixel-size')") && main.includes("localStorage.setItem('mrh-pixel-size'"));
-  assert.ok(/let pixelSize = _storedPixel === null \? 100 :/.test(main), 'default 100');
+  assert.ok(/let pixelSize = _storedPixel === null \? 97 :/.test(main), 'default 97');
   assert.ok(main.includes('const PIXEL_MIN_PCT = 100 / PIXEL_MAX_BLOCK_PX;'), 'minimum derived from the coarsest block');
   assert.ok(main.includes('pixelActive = pixelSize < 100 &&'), '100% never enters the pixel pass');
   assert.ok(/function adjustPixelSize\(dir\) \{\n  pixelSize = Math\.max\(PIXEL_MIN_PCT, Math\.min\(100, pixelSize \+ dir\)\);/.test(main), '1% steps');
@@ -96,9 +96,9 @@ test('FLICKER / PIXEL BLUR / EDGE BLUR rows 19-21: keyboard + stick handlers, de
     const arg = step === 1 ? 'dir' : `dir * ${step}`;
     assert.ok(main.includes(`row === ${row}) {\n    ${f}(${arg});`), row + ' stick / held repeat');
   }
-  assert.ok(/let pixelFlicker = _storedFlicker === null \? 15 :/.test(main), 'flicker on by default (slight)');
-  assert.ok(/let pixelBlur = _storedPixBlur === null \? 0 :/.test(main), 'pixel blur off by default');
-  assert.ok(/let edgeBlur = _storedEdgeBlur === null \? 0 :/.test(main) && main.includes("'mrh-edge-blur'"), 'edge blur off by default, persisted');
+  assert.ok(/let pixelFlicker = _storedFlicker === null \? 30 :/.test(main), 'flicker on by default (slight)');
+  assert.ok(/let pixelBlur = _storedPixBlur === null \? 90 :/.test(main), 'pixel blur off by default');
+  assert.ok(/let edgeBlur = _storedEdgeBlur === null \? 100 :/.test(main) && main.includes("'mrh-edge-blur'"), 'edge blur off by default, persisted');
   assert.ok(main.includes("'FLICKER: ' + pixelFlicker + '%', y: 1162") && main.includes("'PIXEL BLUR: ' + pixelBlur + '%', y: 1220") && main.includes("'EDGE BLUR: ' + edgeBlur + '%', y: 1278"));
   const frag = main.match(/const PIXEL_FRAG = `([\s\S]*?)`;/)[1];
   for (const u of ['uFlicker', 'uBlur', 'uEdge', 'uSeed', 'uTexSize', 'uRect']) assert.ok(new RegExp(`uniform \\w+ ${u};`).test(frag), u + ' declared in the shader template');

@@ -716,7 +716,7 @@ let pendingSnap = 0; // desktop only (keyboard is edge-triggered already)
 // Flashlight mode variables
 let flashlightMode = false;
 const _storedMonster = localStorage.getItem('mrh-monster');
-let monsterOn = _storedMonster === null ? true : _storedMonster === '1';   // MONSTER setting: OFF = no creature (render, AI, audio)
+let monsterOn = _storedMonster === null ? false : _storedMonster === '1';   // MONSTER setting: OFF = no creature (render, AI, audio)
 let flashlightModel = null;
 let stencilWriter = null;    // writes stencil mask where light reaches
 let beamGlow = null;         // visible glow effect
@@ -726,31 +726,31 @@ let roomBrightness = +(localStorage.getItem('mrh-room-brightness') || 0);  // 0 
 const _storedMask = localStorage.getItem('mrh-mask-strength');
 let maskStrength = _storedMask === null ? 100 : Math.max(0, Math.min(100, +(_storedMask) || 0));  // % of darkness the light spot removes
 const _storedDist = localStorage.getItem('mrh-flash-dist');
-let flashFalloffFt = _storedDist === null ? 20 : Math.max(1, Math.min(39, Math.round(+(_storedDist) || 20)));  // flashlight falloff DISTANCE in feet (linear fade to black over it)
+let flashFalloffFt = _storedDist === null ? 33 : Math.max(1, Math.min(39, Math.round(+(_storedDist) || 33)));  // flashlight falloff DISTANCE in feet (linear fade to black over it)
 const _storedFade = localStorage.getItem('mrh-flash-fade');
 let flashFade = _storedFade === null ? 30 : Math.max(0, Math.min(100, +(_storedFade) || 0));  // edge fade strength (0-100%)
 const _storedBeam = localStorage.getItem('mrh-flash-beam');
-let flashBeam = _storedBeam === null ? false : _storedBeam === '1';  // beam glow effect on/off
+let flashBeam = _storedBeam === null ? true : _storedBeam === '1';  // beam glow effect on/off
 const _storedBeamDbg = localStorage.getItem('mrh-beam-debug');
 let beamDebug = _storedBeamDbg === null ? false : _storedBeamDbg === '1';  // BEAM DEBUG: paint the beam with the lit-fraction colormap instead of BEAM_COLOR (default OFF)
 const _storedThru = localStorage.getItem('mrh-flash-thru2');
-let flashThruFurniture = _storedThru === null ? false : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
+let flashThruFurniture = _storedThru === null ? true : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
 const _storedBlur = localStorage.getItem('mrh-light-blur');
-let lightBlur = _storedBlur === null ? 6 : Math.max(0, Math.min(20, Math.round(+(_storedBlur) || 6)));  // Gaussian blur strength for the vis field: higher = softer lit/unlit transition
+let lightBlur = _storedBlur === null ? 20 : Math.max(0, Math.min(20, Math.round(+(_storedBlur) || 20)));  // Gaussian blur strength for the vis field: higher = softer lit/unlit transition
 const _storedBlurDyn = localStorage.getItem('mrh-blur-dyn');
-let blurDynOnly = _storedBlurDyn === null ? true : _storedBlurDyn === '1';  // ON: the blur only softens the dynamic mesh (furniture); OFF: it softens everything
+let blurDynOnly = _storedBlurDyn === null ? false : _storedBlurDyn === '1';  // ON: the blur only softens the dynamic mesh (furniture); OFF: it softens everything
 const _storedGlow = localStorage.getItem('mrh-beam-glow');
-let beamGlowLevel = _storedGlow === null ? 40 : Math.max(0, Math.min(100, +(_storedGlow) || 0));  // beam visibility (0-100%)
+let beamGlowLevel = _storedGlow === null ? 4 : Math.max(0, Math.min(100, +(_storedGlow) || 0));  // beam visibility (0-100%)
 const _storedOver = localStorage.getItem('mrh-flash-over2');
-let flashOver = _storedOver === null ? 10 : Math.max(0, Math.min(100, Math.round(+(_storedOver) || 0)));  // over reach: white core ends at this % of the falloff distance
+let flashOver = _storedOver === null ? 5 : Math.max(0, Math.min(100, Math.round(+(_storedOver) || 0)));  // over reach: white core ends at this % of the falloff distance
 const _storedBeamDiam = localStorage.getItem('mrh-beam-diam');
 let beamDiameter = _storedBeamDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedBeamDiam) || 0)));  // visible beam cone width (% of stock cone diameter)
 const _storedLightDiam = localStorage.getItem('mrh-light-diam');
 let lightDiameter = _storedLightDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedLightDiam) || 0)));  // lit-area cone width (% of stock cone diameter)
 const _storedInnerBeamDiam = localStorage.getItem('mrh-inner-beam-diam');
-let innerBeamDiameter = _storedInnerBeamDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerBeamDiam) || 0)));  // inner visible beam cone width (% of outer beam diameter)
+let innerBeamDiameter = _storedInnerBeamDiam === null ? 75 : Math.max(0, Math.min(100, Math.round(+(_storedInnerBeamDiam) || 0)));  // inner visible beam cone width (% of outer beam diameter)
 const _storedInnerLightDiam = localStorage.getItem('mrh-inner-light-diam');
-let innerLightDiameter = _storedInnerLightDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerLightDiam) || 0)));  // inner lit-area cone width (% of outer light diameter)
+let innerLightDiameter = _storedInnerLightDiam === null ? 75 : Math.max(0, Math.min(100, Math.round(+(_storedInnerLightDiam) || 0)));  // inner lit-area cone width (% of outer light diameter)
 let spotGroup = null;        // light receivers: stencil-only redraw of the room/monster, lit per pixel
 let coneDarkness = null;     // second darkness pass drawn ONLY inside the light spot
 let flashlightOver = null;   // over-bright additive pass inside the light spot
@@ -803,7 +803,7 @@ const _thruHidden = [];          // reused per frame (no per-frame allocation)
 const PIXEL_MAX_BLOCK_PX = 10;
 const PIXEL_MIN_PCT = 100 / PIXEL_MAX_BLOCK_PX;
 const _storedPixel = localStorage.getItem('mrh-pixel-size');
-let pixelSize = _storedPixel === null ? 100 : Math.max(PIXEL_MIN_PCT, Math.min(100, Math.round(+_storedPixel) || 100));
+let pixelSize = _storedPixel === null ? 97 : Math.max(PIXEL_MIN_PCT, Math.min(100, Math.round(+_storedPixel) || 100));
 let pixelActive = false;     // set per frame: pixelSize < 100 and the pass is usable
 let pixelBusy = false;       // true while the nested world render runs (scene.onBeforeRender re-entry guard)
 let pixelW = 0, pixelH = 0;  // size of the low-res target this frame
@@ -915,11 +915,11 @@ const PIXEL_FRAG = `
 // FLICKER (row 19): max per-OBJECT-cell black flicker, %. PIXEL BLUR (row 20) / EDGE BLUR (row 21): % of
 // the widest blur (100% = a 2-cell box). All three only exist inside the pixel pass, i.e. while PIXEL SIZE < 100%.
 const _storedFlicker = localStorage.getItem('mrh-pixel-flicker');
-let pixelFlicker = _storedFlicker === null ? 15 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
+let pixelFlicker = _storedFlicker === null ? 30 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
 const _storedPixBlur = localStorage.getItem('mrh-pixel-blur');
-let pixelBlur = _storedPixBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
+let pixelBlur = _storedPixBlur === null ? 90 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
 const _storedEdgeBlur = localStorage.getItem('mrh-edge-blur');
-let edgeBlur = _storedEdgeBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedEdgeBlur) || 0));
+let edgeBlur = _storedEdgeBlur === null ? 100 : Math.max(0, Math.min(100, Math.round(+_storedEdgeBlur) || 0));
 let pixelSeed = 0;           // flicker frame counter (wraps; keeps the hash input small)
 const pixelUniforms = {      // shared by the three composite quads (only uRect is per quad)
   uTex: { value: null }, uMask: { value: null }, uTexSize: { value: new THREE.Vector2(1, 1) },
