@@ -414,7 +414,7 @@ function distort(geo, amount) {
   return geo;
 }
 
-const MON_TOP_LIGHT = 0.4, MON_SIDE_LIGHT = 0.15;   // owner's natural-light numbers: from above 40%, from the sides 15% (light intensities)
+const MON_TOP_LIGHT = 0.8, MON_SIDE_LIGHT = 0.5;   // owner's natural-light numbers: from above 80%, from the sides 50% (light intensities)
 const MON_SKIN = 0x4a2814;                           // dark, murky greenish red (red base, olive undertone)
 
 class Monster {
@@ -516,14 +516,7 @@ class Monster {
       eye.position.set(x, 0.17 + (x > 0 ? -0.012 : 0), 0.105);
       this.head.add(eye);
     }
-    // Long gash of a mouth.
-    this.mouth = new THREE.Mesh(
-      new THREE.BoxGeometry(0.06, 0.16, 0.03),
-      new THREE.MeshBasicMaterial({ color: 0x300000 }),
-    );
-    this.mouth.position.set(0.005, 0.02, 0.1);
-    this.mouth.rotation.z = 0.12;
-    this.head.add(this.mouth);
+
     this.face = new THREE.Object3D();
     this.face.position.set(0, 0.15, 0.12);
     this.head.add(this.face);
@@ -602,8 +595,6 @@ class Monster {
       this.headBase.y + this.twitch.y,
       this.headBase.z + this.twitch.z,
     );
-    this.mouth.scale.y = 0.6 + this.reach * 1.3 + (frantic ? Math.random() * 0.8 : 0);
-
     // Occasional one-frame glitch squash.
     if (Math.random() < (frantic ? 0.3 : 0.01)) this.body.scale.set(rand(0.85, 1.2), rand(0.95, 1.05), 1);
     else this.body.scale.set(1, 1, 1);
