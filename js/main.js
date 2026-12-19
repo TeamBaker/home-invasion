@@ -1183,7 +1183,7 @@ let settingsDownAcc = 0;       // time banked toward the next auto-repeat step
 let settingsSideHeld = 0;      // seconds the stick has been held LEFT/RIGHT on the current row
 let settingsSideAcc = 0;       // value steps banked toward the next auto-repeat step
 let settingsSideDir = 0;       // direction of that hold (+1 right, -1 left)
-let settingsPanel = null;      // camera-attached canvas quad (XR-visible)
+let settingsPanel = null;      // world-space canvas quad (XR-visible), placed ~1 m ahead of the HMD on open
 let settingsCanvas = null;
 let settingsCtx = null;
 let settingsTex = null;
@@ -1628,8 +1628,9 @@ function updateMonster(dt) {
     const step = Math.min(speed * dt, wp.mode === 'direct' ? dist : sl + speed * dt);
     // Final lunge: within arm's reach with a clear line, ignore the body-radius margin.
     const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell);
-    const [nx, nz] = wp.mode === 'escape' ? [_mL.x + sx * step, _mL.z + sz * step]
-      : nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge);
+    // Escape (inside a margin) collides with real geometry and unscanned space too: it walked
+    // straight through walls / dead space to a free cell up to 3 m away on the far side.
+    const [nx, nz] = nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge || wp.mode === 'escape');
     moved = Math.hypot(nx - _mL.x, nz - _mL.z);
     faceX = sx; faceZ = sz;
     _mL.x = nx; _mL.z = nz;
@@ -2916,9 +2917,8 @@ function createSettingsPanel() {
   settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * SETTINGS_H / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.layers.set(LAYER_UI);
-  settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
-  camera.add(settingsPanel);
+  scene.add(settingsPanel);   // world-fixed: placed in front of the HMD on each open (placeSettingsPanel)
 
   updateSettingsPanel();
 }
@@ -2992,6 +2992,16 @@ function updateSettingsPanel() {
   settingsTex.needsUpdate = true;
 }
 
+// Pin the panel in world space 1 m in front of the head, facing it. Reads camera.matrixWorld
+// as-is (XR eye poses live there; never recomputed here). Same mesh/layer => visible in both eyes.
+const _panelPos = new THREE.Vector3(), _panelQuat = new THREE.Quaternion(), _panelScl = new THREE.Vector3();
+function placeSettingsPanel() {
+  camera.matrixWorld.decompose(_panelPos, _panelQuat, _panelScl);
+  settingsPanel.quaternion.copy(_panelQuat);
+  settingsPanel.position.set(0, 0, -1).applyQuaternion(_panelQuat).add(_panelPos);
+  settingsPanel.updateMatrixWorld(true);
+}
+
 function toggleSettingsPanel() {
   // Flags flip first so a rendering hiccup can never leave the game stuck.
   settingsPanelOpen = !settingsPanelOpen;
@@ -2999,6 +3009,7 @@ function toggleSettingsPanel() {
 
   try {
     if (!settingsPanel) createSettingsPanel();
+    if (settingsPanelOpen) placeSettingsPanel();
     settingsPanel.visible = settingsPanelOpen;
 
     if (settingsPanelOpen) {

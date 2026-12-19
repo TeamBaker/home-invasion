@@ -298,7 +298,12 @@ export function classifyPlanes(recs) {
 
   // Floor: labelled floor planes, else the lowest big up-facing horizontal plane near y=0.
   let floors = horiz.filter((r) => r.label === 'floor');
-  if (!floors.length) {
+  if (floors.length) {
+    // Multi-storey scans label every level's floor 'floor'. Keep only the level the player stands on:
+    // the cluster nearest the local-floor origin (y = 0). Averaging storeys put floorY in mid-air.
+    const f0 = floors.reduce((a, r) => (Math.abs(r.y) < Math.abs(a.y) ? r : a));
+    floors = floors.filter((r) => Math.abs(r.y - f0.y) < 0.5);
+  } else {
     const big = horiz.filter((r) => !isCeil(r) && !r.label && polyArea(r.pts) > 1).sort((a, b) => a.y - b.y);
     if (big.length && big[0].y < 0.3) floors = big.filter((r) => Math.abs(r.y - big[0].y) < 0.12);
   }
@@ -597,7 +602,8 @@ function sameMesh(rec, mesh, label, m) {
   return sameArray(rec.vCopy, mesh.vertices) && sameArray(rec.iCopy, mesh.indices);
 }
 
-const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02;
+const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02
+  || Math.abs(a[0] - m[0]) + Math.abs(a[2] - m[2]) + Math.abs(a[8] - m[8]) + Math.abs(a[10] - m[10]) > 0.01;   // yaw ~0.3°+
 
 // Records whose key left `set`, removed from `map` and returned (null if none). Map.forEach with a
 // module-level callback: `for (const [k, v] of map)` allocates per element, every XR frame.
@@ -709,9 +715,16 @@ export class RoomModel {
         d.meshesInFrame = meshes ? meshes.size ?? [...meshes].length : 0;
         if (meshes) {
           let gone = takeGone(this.meshes, meshes);   // as for planes: identical re-issued meshes keep their record (and caches)
+          let mslot = 0;
           for (const mesh of meshes) {
             const rec = this.meshes.get(mesh);
-            if (rec && rec.changed === mesh.lastChangedTime) continue;
+            if (rec && rec.changed === mesh.lastChangedTime) {
+              // Same budgeted pose poll as planes: when Quest re-localises, every pose in the reference space
+              // moves. A mesh frozen at its first pose drifts off the planes (red nav tiles on open floor).
+              if (!poseDue(mslot++, d.framesRead, d.meshesInFrame, POSE_BUDGET)) continue;
+              const p = frame.getPose(mesh.meshSpace, refSpace);
+              if (!p || !moved(rec.matrix, p.transform.matrix)) continue;   // moved: falls through, new record
+            }
             const pose = frame.getPose(mesh.meshSpace, refSpace);
             if (!pose) continue;
             const label = String(mesh.semanticLabel || '').toLowerCase();
