@@ -545,21 +545,19 @@ export class NavGrid {
   }
 
   /**
-   * Pick a reachable spawn point around `desired` metres from the player, preferring
-   * directions opposite (fx,fz) — i.e. behind them. Call setTarget(player) first.
+   * Pick a uniformly random reachable spawn cell (BFS-connected to the target — call
+   * setTarget(player) first), at least `minD` metres from the player. No directional bias.
+   * (fx, fz, desired are accepted for call-site compatibility and ignored.)
    */
   pickSpawn(px, pz, fx, fz, desired, minD = 1.8) {
     if (!this.ok || this.targetCell < 0) return null;
-    let best = -1, bestS = -Infinity, far = -1, farD = 0;
+    let best = -1, n = 0, far = -1, farD = 0;
     for (let k = 0; k < this.dist.length; k++) {
       if (this.dist[k] < 0) continue;
-      const x = this.centerX(k) - px, z = this.centerZ(k) - pz;
-      const d = Math.hypot(x, z);
+      const d = Math.hypot(this.centerX(k) - px, this.centerZ(k) - pz);
       if (d > farD) { farD = d; far = k; }
       if (d < minD) continue;
-      const behind = -(x * fx + z * fz) / d;     // 1 = directly behind
-      const s = behind * 2 - Math.abs(d - desired) * 0.5 + Math.random() * 0.4;
-      if (s > bestS) { bestS = s; best = k; }
+      if (Math.random() * ++n < 1) best = k;   // reservoir sample: uniform over eligible cells
     }
     const k = best >= 0 ? best : far;
     return k >= 0 ? { x: this.centerX(k), z: this.centerZ(k) } : null;
