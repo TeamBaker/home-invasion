@@ -298,7 +298,12 @@ export function classifyPlanes(recs) {
 
   // Floor: labelled floor planes, else the lowest big up-facing horizontal plane near y=0.
   let floors = horiz.filter((r) => r.label === 'floor');
-  if (!floors.length) {
+  if (floors.length) {
+    // Multi-storey scans label every level's floor 'floor'. Keep only the level the player stands on:
+    // the cluster nearest the local-floor origin (y = 0). Averaging storeys put floorY in mid-air.
+    const f0 = floors.reduce((a, r) => (Math.abs(r.y) < Math.abs(a.y) ? r : a));
+    floors = floors.filter((r) => Math.abs(r.y - f0.y) < 0.5);
+  } else {
     const big = horiz.filter((r) => !isCeil(r) && !r.label && polyArea(r.pts) > 1).sort((a, b) => a.y - b.y);
     if (big.length && big[0].y < 0.3) floors = big.filter((r) => Math.abs(r.y - big[0].y) < 0.12);
   }

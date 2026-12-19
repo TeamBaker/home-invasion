@@ -202,6 +202,33 @@ test('overhead geometry does not block: an opening under a lintel stays walkable
   assert.ok(crossedAt !== null && crossedAt > 1.0 && crossedAt < 2.0, `crossed z=0 through the opening (x=${crossedAt})`);
 });
 
+// Two-storey scan (shadow81): Quest labels the upstairs floor 'floor' too. floorY must be the
+// player's storey, not the average — averaging lifted the mesh band into the ceiling (red tiles
+// on open floor) and dropped every couch/table plane as 'below the band'.
+test('multi-storey scan: floorY is the player storey, ceiling mesh and upstairs never block', () => {
+  const { frame, refSpace } = fakeFrame([
+    ...scene(),
+    horizPlane('floor', 2.5, -3, -3, 3, 3),            // upstairs floor (same footprint, one level up)
+    horizPlane('floor', 2.52, -1, -1, 1, 1),
+  ]);
+  const I = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const ms = { id: 'mesh-space' };
+  const getPose = frame.getPose;
+  frame.getPose = (s, r) => (s === ms ? { transform: { matrix: I } } : getPose(s, r));
+  // room mesh ceiling slab at 2.1-2.2 m over the whole downstairs
+  const v = [], idx = [];
+  for (const y of [2.1, 2.2]) for (const [x, z] of [[-3, -3], [3, -3], [3, 3], [-3, 3]]) v.push(x, y, z);
+  idx.push(0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7);
+  frame.detectedMeshes = new Set([{ meshSpace: ms, vertices: new Float32Array(v), indices: new Uint32Array(idx), semanticLabel: '', lastChangedTime: 1 }]);
+  const m = new RoomModel();
+  m.ingest(frame, refSpace); m.rebuild({ x: 0, z: -1.5 });
+  assert.ok(Math.abs(m.floorY) < 0.05, `floorY on the player storey (${m.floorY})`);
+  assert.equal(m.counts.floor, 1);
+  assert.equal(m.counts.furniture, 1, 'table plane still classified as furniture');
+  assert.equal(m.nav.passable(0, -1.5, true), true, 'open floor under the ceiling mesh is walkable');
+  assert.equal(m.nav.passable(-1.5, -1.6, true), false, 'table blocks');
+});
+
 // Real Quest layout: each room reports its partition as a FULL rectangle spanning the
 // doorway (room A's at z=0, room B's 12 cm away at z=0.12), plus a 'door frame' plane
 // at x 1.0..2.0, and the global mesh contains the propped-open door slab.
