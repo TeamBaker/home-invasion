@@ -1628,8 +1628,9 @@ function updateMonster(dt) {
     const step = Math.min(speed * dt, wp.mode === 'direct' ? dist : sl + speed * dt);
     // Final lunge: within arm's reach with a clear line, ignore the body-radius margin.
     const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell);
-    const [nx, nz] = wp.mode === 'escape' ? [_mL.x + sx * step, _mL.z + sz * step]
-      : nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge);
+    // Escape (inside a margin) collides with real geometry and unscanned space too: it walked
+    // straight through walls / dead space to a free cell up to 3 m away on the far side.
+    const [nx, nz] = nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge || wp.mode === 'escape');
     moved = Math.hypot(nx - _mL.x, nz - _mL.z);
     faceX = sx; faceZ = sz;
     _mL.x = nx; _mL.z = nz;

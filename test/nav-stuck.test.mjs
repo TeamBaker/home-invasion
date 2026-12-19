@@ -245,3 +245,35 @@ test('every saved scan in scans/ (if present): sustained chase without blocked o
     assert.equal(R.inRaw, 0, f);
   }
 });
+
+// v=shadow82 (owner: "non scanned areas are automatically not able to be walked on"). Two rooms
+// whose floor polygons stop 15 cm apart at their shared wall, a real door in that wall, and a
+// second door in room A's outer wall onto UNSCANNED space.
+test('unscanned space is never walkable: door thresholds bridge scanned floor only, box rule at floor edges', () => {
+  const rect = (x0, z0, x1, z1) => ({ pts: [{ x: x0, z: z0 }, { x: x1, z: z0 }, { x: x1, z: z1 }, { x: x0, z: z1 }] });
+  // doorFootprint order: edge 0→1 along the wall, 1→2 across it (±1 m).
+  const door = (x0, x1, zw) => ({ pts: [{ x: x0, z: zw - 1 }, { x: x1, z: zw - 1 }, { x: x1, z: zw + 1 }, { x: x0, z: zw + 1 }] });
+  const g = shipped();
+  g.build({ floors: [rect(-2, -3, 2.07, -0.075), rect(-2, 0.075, 2, 3)],   // 2.07: an edge off the cell lines
+    walls: [[-2, -0.075, 2, -0.075], [-2, 0.075, 2, 0.075], [-2, -3, 2, -3]],
+    solids: [], points: null,
+    open: [door(-0.45, 0.45, 0), door(-0.45, 0.45, -3)] }, { x: 0, z: -1.5 });
+  g.setTarget(0, -1.5);
+  assert.ok(Number.isFinite(g.pathLength(0, 1.5)), 'the real door between the scanned rooms still connects them');
+  assert.equal(g.passable(0, 0), true, 'threshold between the two floors is walkable');
+  let walkOut = 0;
+  for (let k = 0; k < g.raw.length; k++) {
+    const x = g.centerX(k), z = g.centerZ(k);
+    const inFloor = (z > -3 && z < -0.075 && x > -2 && x < 2.07) || (z > 0.075 && z < 3 && Math.abs(x) < 2);
+    if (!g.block[k] && !inFloor && !(Math.abs(x) < 0.45 && Math.abs(z) < 0.075)) walkOut++;
+  }
+  assert.equal(walkOut, 0, 'no walkable cell outside the scanned floor except the door threshold');
+  for (const z of [-3.1, -3.3, -3.6]) assert.equal(g.passable(0, z, true), false, `door onto unscanned space opens nothing at z=${z}`);
+  // Box rule: a cell whose centre is on the floor but whose box pokes past its edge is unscanned.
+  let straddle = 0;
+  for (let k = 0; k < g.raw.length; k++) {
+    const x = g.centerX(k), z = g.centerZ(k), hc = g.cell / 2;
+    if (z > -2.5 && z < -0.5 && x < 2.07 && x + hc > 2.07) { straddle++; assert.equal(g.raw[k], 2, `cell at x=${x.toFixed(3)} straddles the floor edge`); }
+  }
+  assert.ok(straddle > 0, 'grid has cells straddling the floor edge');
+});

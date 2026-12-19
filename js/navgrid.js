@@ -29,6 +29,7 @@ const setOut = (out, x, z, mode) => { out.x = x; out.z = z; out.mode = mode; ret
 // 8-neighbourhood: [dx, dz]
 const NB = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
 const NBX = Int32Array.from(NB, (d) => d[0]), NBZ = Int32Array.from(NB, (d) => d[1]);   // same order, flat
+const DOOR_REACH = 0.35;   // m: a door threshold bridges scanned floor at most this far away on each side
 const PATH_STEPS = 120, PATH_CAP = PATH_STEPS + 2;   // flow-field cells followed per steer() + start + target
 
 export class NavGrid {
@@ -103,7 +104,9 @@ export class NavGrid {
     if (this.outsideBlocked) {
       raw.fill(OUTSIDE);
       for (const f of floors) this._fillPoly(f.pts, FREE);
+      this._boxFloor(floors);
     }
+    const floor = open.length ? raw.slice() : null;   // scanned floor (FREE) before anything is drawn on it
     for (const s of solids) { this._fillPoly(s.pts, OBSTACLE); this._strokePoly(s.pts); }
     for (const w of walls) this._stroke(w[0], w[1], w[2], w[3]);
     if (points) {   // cellOf() inlined
@@ -115,7 +118,8 @@ export class NavGrid {
     }
     // Doorways last: the floor polygons of the two rooms stop at their walls (the doorway
     // threshold is outside both), and furniture planes / jamb strokes reach into it.
-    for (const o of open) this._fillPoly(o.pts, FREE, true);
+    // Unscanned space stays off-limits: a door only opens the threshold between two scanned floors.
+    for (const o of open) this._carveDoor(o.pts, floor);
 
     // Inflate by the monster's radius.
     const block = this.block = new Uint8Array(n);
@@ -143,7 +147,7 @@ export class NavGrid {
   }
 
   // ── rasterizers ──
-  _fillPoly(pts, value, force = false) {
+  _fillPoly(pts, value) {
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     for (const p of pts) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z); }
     const c = this.cell;
@@ -151,8 +155,51 @@ export class NavGrid {
     const cz0 = Math.max(0, Math.floor((z0 - this.minZ) / c)), cz1 = Math.min(this.h - 1, Math.floor((z1 - this.minZ) / c));
     for (let z = cz0; z <= cz1; z++) for (let x = cx0; x <= cx1; x++) {
       const k = z * this.w + x;
-      if (value === FREE && !force && this.raw[k] === OBSTACLE) continue;
+      if (value === FREE && this.raw[k] === OBSTACLE) continue;
       if (pointInPoly(this.minX + (x + 0.5) * c, this.minZ + (z + 0.5) * c, pts)) this.raw[k] = value;
+    }
+  }
+  /** Box rule: a cell is floor only if its whole box is scanned floor — a cell poking past the
+   *  floor polygon (into unscanned space) is unscanned. Corner test against the union of floors. */
+  _boxFloor(floors) {
+    const c = this.cell, w = this.w, raw = this.raw;
+    const corner = new Int8Array((w + 1) * (this.h + 1)).fill(-1);
+    const inF = (x, z) => {
+      const i = z * (w + 1) + x;
+      if (corner[i] < 0) {
+        const px = this.minX + x * c, pz = this.minZ + z * c;
+        corner[i] = floors.some((f) => pointInPoly(px, pz, f.pts)) ? 1 : 0;
+      }
+      return corner[i];
+    };
+    for (let z = 0; z < this.h; z++) for (let x = 0; x < w; x++) {
+      const k = z * w + x;
+      if (raw[k] === FREE && !(inF(x, z) && inF(x + 1, z) && inF(x, z + 1) && inF(x + 1, z + 1))) raw[k] = OUTSIDE;
+    }
+  }
+  /** Doorway footprint (doorFootprint order: edge 0→1 along the wall, 1→2 across it): scanned
+   *  geometry inside is cleared as before. An unscanned cell opens only on the threshold itself —
+   *  inside the door's width with scanned floor within DOOR_REACH on BOTH sides across the wall.
+   *  A door onto unscanned space opens nothing past its own floor (it was a 1 m pocket into the void). */
+  _carveDoor(pts, floor) {
+    const c = this.cell, raw = this.raw;
+    let vx = pts[2].x - pts[1].x, vz = pts[2].z - pts[1].z;
+    const vl = Math.hypot(vx, vz) || 1; vx /= vl; vz /= vl;
+    const reach = (x, z, sg) => {
+      for (let t = c * 0.5; t <= DOOR_REACH + 1e-9; t += c * 0.5) {
+        const k = this.cellOf(x + vx * t * sg, z + vz * t * sg);
+        if (k >= 0 && floor[k] === FREE) return true;
+      }
+      return false;
+    };
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    for (const p of pts) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z); }
+    const cx0 = Math.max(0, Math.floor((x0 - this.minX) / c)), cx1 = Math.min(this.w - 1, Math.floor((x1 - this.minX) / c));
+    const cz0 = Math.max(0, Math.floor((z0 - this.minZ) / c)), cz1 = Math.min(this.h - 1, Math.floor((z1 - this.minZ) / c));
+    for (let z = cz0; z <= cz1; z++) for (let x = cx0; x <= cx1; x++) {
+      const k = z * this.w + x, px = this.minX + (x + 0.5) * c, pz = this.minZ + (z + 0.5) * c;
+      if (!pointInPoly(px, pz, pts)) continue;
+      if (!this.outsideBlocked || floor[k] === FREE || (reach(px, pz, 1) && reach(px, pz, -1))) raw[k] = FREE;
     }
   }
   _stroke(ax, az, bx, bz) {
@@ -336,6 +383,11 @@ export class NavGrid {
     const p = this.path[this.pathN - 1];
     return setOut(out, p.x, p.z, mode);
   }
+  _setCell(out, k, mode) {   // setOut at the centre of cell k (= path[i] for flow-field cell i), computed where stored
+    const x = k % this.w;
+    out.x = this.minX + (x + 0.5) * this.cell; out.z = this.minZ + ((k - x) / this.w + 0.5) * this.cell; out.mode = mode;
+    return out;
+  }
   /** lineFree from the centre of cell k (a) to (bx,bz). */
   _lineFreeCell(k, bx, bz, raw, skipEnd) {
     if (!this.ok) return true;
@@ -418,7 +470,8 @@ export class NavGrid {
       S[0] = mx; S[1] = mz; S[2] = p.x; S[3] = p.z; S[4] = isTarget ? this.radius + c : 0;
       let ok = this._lineFree(false);
       if (ok && isTarget) { S[4] = c; ok = this._lineFree(true); }
-      if (ok) return setOut(out, p.x, p.z, 'path');
+      // Not setOut(out, p.x, p.z): re-boxing doubles read back from the pool allocated per frame.
+      if (ok) return isTarget ? setOut(out, tx, tz, 'path') : this._setCell(out, cells[i], 'path');
     }
     // Already at the stand-in cell and you are past something scanned (inside clutter / behind
     // an edge): wait at its centre rather than push into it.

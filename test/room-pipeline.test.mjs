@@ -3,7 +3,7 @@
 // classification → NavGrid → BFS. Same code the headset runs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RoomModel, framePlanes, inDoor, meshIndicesOutsideDoors } from '../js/roommodel.js';
+import { RoomModel, framePlanes, inDoor, meshIndicesOutsideDoors, pointInPolyXZ } from '../js/roommodel.js';
 import { fakeFrame, horizPlane, vertPlane } from '../js/simroom.js';
 import { serializeScan } from '../js/scandump.js';
 
@@ -341,26 +341,43 @@ test('real scan: both rooms connect through the doorways', async () => {
   assert.equal(m.counts.wall, 20);
   assert.ok(m.doorZones.length >= 8, `door zones: ${m.doorZones.length}`);
 
-  // Every floor-reaching door is walkable straight through, 0.45 m either side of the plane.
+  // Every floor-reaching door with scanned floor on both sides is walkable straight through,
+  // 0.45 m either side of the plane. A door onto UNSCANNED space opens nothing into it (v=shadow82:
+  // its zone carved a 1 m pocket into the void) — walkable up to it from the scanned side only.
   const room1 = { x: 0.6, z: -3.7 }, room2 = { x: 9.0, z: -2.6 };   // far corners of the two floor polygons
   nav.setTarget(room1.x, room1.z);
-  let doors = 0;
+  const scanned = (x, z) => m.floors.some((f) => pointInPolyXZ(x, z, f.pts));
+  let doors = 0, oneSided = 0;
   for (const r of m.planes.values()) {
     if (!['door', 'door frame'].includes(r.label) || Math.min(...r.pts.map((p) => p.y)) > m.floorY + 1.6) continue;
     doors++;
     let nx = r.matrix[4], nz = r.matrix[6]; const l = Math.hypot(nx, nz); nx /= l; nz /= l;
     const cx = r.pts.reduce((s, p) => s + p.x, 0) / r.pts.length, cz = r.pts.reduce((s, p) => s + p.z, 0) / r.pts.length;
-    for (const t of [-0.45, -0.2, 0, 0.2, 0.45]) {
-      const x = cx + nx * t, z = cz + nz * t;
-      assert.equal(nav.passable(x, z), true, `door at (${cx.toFixed(2)},${cz.toFixed(2)}) blocked at ${t} m`);
-      assert.ok(Number.isFinite(nav.pathLength(x, z)), `door at (${cx.toFixed(2)},${cz.toFixed(2)}) unreachable at ${t} m`);
+    const at = (t) => ({ x: cx + nx * t, z: cz + nz * t }), name = `door at (${cx.toFixed(2)},${cz.toFixed(2)})`;
+    const sides = [-1, 1].filter((sg) => scanned(at(sg * 0.45).x, at(sg * 0.45).z));
+    assert.ok(sides.length >= 1, `${name}: scanned floor on at least one side`);
+    const ts = sides.length === 2 ? [-0.45, -0.2, 0, 0.2, 0.45] : [0.45, 0.2].map((t) => t * sides[0]);
+    for (const t of ts) {
+      const { x, z } = at(t);
+      assert.equal(nav.passable(x, z), true, `${name} blocked at ${t} m`);
+      assert.ok(Number.isFinite(nav.pathLength(x, z)), `${name} unreachable at ${t} m`);
+    }
+    if (sides.length === 1) {
+      oneSided++;
+      for (const t of [0.2, 0.45]) {
+        const { x, z } = at(-t * sides[0]);
+        assert.equal(nav.passable(x, z, true), false, `${name}: unscanned side walkable at ${t} m`);
+      }
     }
   }
   assert.equal(doors, 8);
+  assert.equal(oneSided, 3, 'three doors lead into unscanned space');
 
   // The propped-open door between the rooms (wall at room1's south-west corner).
   assert.equal(nav.passable(-0.10, -4.37), true, 'doorway centre is walkable');
-  assert.equal(nav.passable(-0.25, -4.90), true, 'swung-open door slab spot is walkable');
+  // The swung-open door leaf lies on room1's floor edge (5 cm from unscanned space): he reaches it,
+  // but his body would overlap the unscanned side, so his centre may not stand exactly there.
+  assert.ok(Number.isFinite(nav.pathLength(-0.25, -4.90)), 'swung-open door slab spot is reachable');
 
   const ab = nav.pathLength(room2.x, room2.z);
   nav.setTarget(room2.x, room2.z);
