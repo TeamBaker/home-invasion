@@ -716,7 +716,7 @@ let pendingSnap = 0; // desktop only (keyboard is edge-triggered already)
 // Flashlight mode variables
 let flashlightMode = false;
 const _storedMonster = localStorage.getItem('mrh-monster');
-let monsterOn = _storedMonster === null ? true : _storedMonster === '1';   // MONSTER setting: OFF = no creature (render, AI, audio)
+let monsterOn = _storedMonster === null ? false : _storedMonster === '1';   // MONSTER setting: OFF = no creature (render, AI, audio)
 let flashlightModel = null;
 let stencilWriter = null;    // writes stencil mask where light reaches
 let beamGlow = null;         // visible glow effect
@@ -726,31 +726,31 @@ let roomBrightness = +(localStorage.getItem('mrh-room-brightness') || 0);  // 0 
 const _storedMask = localStorage.getItem('mrh-mask-strength');
 let maskStrength = _storedMask === null ? 100 : Math.max(0, Math.min(100, +(_storedMask) || 0));  // % of darkness the light spot removes
 const _storedDist = localStorage.getItem('mrh-flash-dist');
-let flashFalloffFt = _storedDist === null ? 20 : Math.max(1, Math.min(39, Math.round(+(_storedDist) || 20)));  // flashlight falloff DISTANCE in feet (linear fade to black over it)
+let flashFalloffFt = _storedDist === null ? 33 : Math.max(1, Math.min(39, Math.round(+(_storedDist) || 33)));  // flashlight falloff DISTANCE in feet (linear fade to black over it)
 const _storedFade = localStorage.getItem('mrh-flash-fade');
 let flashFade = _storedFade === null ? 30 : Math.max(0, Math.min(100, +(_storedFade) || 0));  // edge fade strength (0-100%)
 const _storedBeam = localStorage.getItem('mrh-flash-beam');
-let flashBeam = _storedBeam === null ? false : _storedBeam === '1';  // beam glow effect on/off
+let flashBeam = _storedBeam === null ? true : _storedBeam === '1';  // beam glow effect on/off
 const _storedBeamDbg = localStorage.getItem('mrh-beam-debug');
 let beamDebug = _storedBeamDbg === null ? false : _storedBeamDbg === '1';  // BEAM DEBUG: paint the beam with the lit-fraction colormap instead of BEAM_COLOR (default OFF)
 const _storedThru = localStorage.getItem('mrh-flash-thru2');
-let flashThruFurniture = _storedThru === null ? false : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
+let flashThruFurniture = _storedThru === null ? true : _storedThru === '1';  // ON: furniture is invisible to the flashlight (visual occlusion only)
 const _storedBlur = localStorage.getItem('mrh-light-blur');
-let lightBlur = _storedBlur === null ? 6 : Math.max(0, Math.min(20, Math.round(+(_storedBlur) || 6)));  // Gaussian blur strength for the vis field: higher = softer lit/unlit transition
+let lightBlur = _storedBlur === null ? 20 : Math.max(0, Math.min(20, Math.round(+(_storedBlur) || 20)));  // Gaussian blur strength for the vis field: higher = softer lit/unlit transition
 const _storedBlurDyn = localStorage.getItem('mrh-blur-dyn');
-let blurDynOnly = _storedBlurDyn === null ? true : _storedBlurDyn === '1';  // ON: the blur only softens the dynamic mesh (furniture); OFF: it softens everything
+let blurDynOnly = _storedBlurDyn === null ? false : _storedBlurDyn === '1';  // ON: the blur only softens the dynamic mesh (furniture); OFF: it softens everything
 const _storedGlow = localStorage.getItem('mrh-beam-glow');
-let beamGlowLevel = _storedGlow === null ? 40 : Math.max(0, Math.min(100, +(_storedGlow) || 0));  // beam visibility (0-100%)
+let beamGlowLevel = _storedGlow === null ? 4 : Math.max(0, Math.min(100, +(_storedGlow) || 0));  // beam visibility (0-100%)
 const _storedOver = localStorage.getItem('mrh-flash-over2');
-let flashOver = _storedOver === null ? 10 : Math.max(0, Math.min(100, Math.round(+(_storedOver) || 0)));  // over reach: white core ends at this % of the falloff distance
+let flashOver = _storedOver === null ? 5 : Math.max(0, Math.min(100, Math.round(+(_storedOver) || 0)));  // over reach: white core ends at this % of the falloff distance
 const _storedBeamDiam = localStorage.getItem('mrh-beam-diam');
 let beamDiameter = _storedBeamDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedBeamDiam) || 0)));  // visible beam cone width (% of stock cone diameter)
 const _storedLightDiam = localStorage.getItem('mrh-light-diam');
 let lightDiameter = _storedLightDiam === null ? 100 : Math.max(0, Math.min(100, Math.round(+(_storedLightDiam) || 0)));  // lit-area cone width (% of stock cone diameter)
 const _storedInnerBeamDiam = localStorage.getItem('mrh-inner-beam-diam');
-let innerBeamDiameter = _storedInnerBeamDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerBeamDiam) || 0)));  // inner visible beam cone width (% of outer beam diameter)
+let innerBeamDiameter = _storedInnerBeamDiam === null ? 75 : Math.max(0, Math.min(100, Math.round(+(_storedInnerBeamDiam) || 0)));  // inner visible beam cone width (% of outer beam diameter)
 const _storedInnerLightDiam = localStorage.getItem('mrh-inner-light-diam');
-let innerLightDiameter = _storedInnerLightDiam === null ? 50 : Math.max(0, Math.min(100, Math.round(+(_storedInnerLightDiam) || 0)));  // inner lit-area cone width (% of outer light diameter)
+let innerLightDiameter = _storedInnerLightDiam === null ? 75 : Math.max(0, Math.min(100, Math.round(+(_storedInnerLightDiam) || 0)));  // inner lit-area cone width (% of outer light diameter)
 let spotGroup = null;        // light receivers: stencil-only redraw of the room/monster, lit per pixel
 let coneDarkness = null;     // second darkness pass drawn ONLY inside the light spot
 let flashlightOver = null;   // over-bright additive pass inside the light spot
@@ -803,7 +803,7 @@ const _thruHidden = [];          // reused per frame (no per-frame allocation)
 const PIXEL_MAX_BLOCK_PX = 10;
 const PIXEL_MIN_PCT = 100 / PIXEL_MAX_BLOCK_PX;
 const _storedPixel = localStorage.getItem('mrh-pixel-size');
-let pixelSize = _storedPixel === null ? 100 : Math.max(PIXEL_MIN_PCT, Math.min(100, Math.round(+_storedPixel) || 100));
+let pixelSize = _storedPixel === null ? 97 : Math.max(PIXEL_MIN_PCT, Math.min(100, Math.round(+_storedPixel) || 100));
 let pixelActive = false;     // set per frame: pixelSize < 100 and the pass is usable
 let pixelBusy = false;       // true while the nested world render runs (scene.onBeforeRender re-entry guard)
 let pixelW = 0, pixelH = 0;  // size of the low-res target this frame
@@ -915,11 +915,11 @@ const PIXEL_FRAG = `
 // FLICKER (row 19): max per-OBJECT-cell black flicker, %. PIXEL BLUR (row 20) / EDGE BLUR (row 21): % of
 // the widest blur (100% = a 2-cell box). All three only exist inside the pixel pass, i.e. while PIXEL SIZE < 100%.
 const _storedFlicker = localStorage.getItem('mrh-pixel-flicker');
-let pixelFlicker = _storedFlicker === null ? 15 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
+let pixelFlicker = _storedFlicker === null ? 30 : Math.max(0, Math.min(100, Math.round(+_storedFlicker) || 0));
 const _storedPixBlur = localStorage.getItem('mrh-pixel-blur');
-let pixelBlur = _storedPixBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
+let pixelBlur = _storedPixBlur === null ? 90 : Math.max(0, Math.min(100, Math.round(+_storedPixBlur) || 0));
 const _storedEdgeBlur = localStorage.getItem('mrh-edge-blur');
-let edgeBlur = _storedEdgeBlur === null ? 0 : Math.max(0, Math.min(100, Math.round(+_storedEdgeBlur) || 0));
+let edgeBlur = _storedEdgeBlur === null ? 100 : Math.max(0, Math.min(100, Math.round(+_storedEdgeBlur) || 0));
 let pixelSeed = 0;           // flicker frame counter (wraps; keeps the hash input small)
 const pixelUniforms = {      // shared by the three composite quads (only uRect is per quad)
   uTex: { value: null }, uMask: { value: null }, uTexSize: { value: new THREE.Vector2(1, 1) },
@@ -1183,7 +1183,7 @@ let settingsDownAcc = 0;       // time banked toward the next auto-repeat step
 let settingsSideHeld = 0;      // seconds the stick has been held LEFT/RIGHT on the current row
 let settingsSideAcc = 0;       // value steps banked toward the next auto-repeat step
 let settingsSideDir = 0;       // direction of that hold (+1 right, -1 left)
-let settingsPanel = null;      // camera-attached canvas quad (XR-visible)
+let settingsPanel = null;      // world-space canvas quad (XR-visible), placed ~1 m ahead of the HMD on open
 let settingsCanvas = null;
 let settingsCtx = null;
 let settingsTex = null;
@@ -1508,12 +1508,23 @@ const toRoom = (world, out) => roomSpace().worldToLocal(out.copy(world));
 const fromRoom = (local) => roomSpace().localToWorld(local);
 const roomYaw = () => _yawEuler.setFromQuaternion(roomSpace().getWorldQuaternion(_q), 'YXZ').y;
 let stuckTime = 0;
+let navSeen = 0;           // nav.version the monster's position was last validated against
+let staleHold = 0;         // s a spawn/relocation has waited on a pending rebuild (capped: scans can change constantly)
+let relocPending = false;  // a scan change left him inside geometry: relocate at the first unseen window
 
 // Put the monster at room-space (x,z), standing on the detected floor.
 function placeMonster(x, z, faceX, faceZ) {
-  _mL.set(x, room.floorAt(x, z), z);
+  const y = room.floorAt(x, z);
+  _mL.set(x, Number.isFinite(y) ? y : room.model.floorY || 0, z);
   monster.root.position.copy(fromRoom(_mL));
   monster.root.rotation.y = Math.atan2(faceX - x, faceZ - z) + roomYaw();
+}
+
+// True while the scan changed but its grid hasn't been rebuilt yet (≤ REBUILD_INTERVAL): placing now
+// would validate against the old scan. Gives up after 1 s so a constantly-changing scan can't stall it.
+function gridStale(dt) {
+  if (!room.model.dirty) { staleHold = 0; return false; }
+  return (staleHold += dt) < 1;
 }
 
 function spawnMonster(dist) {
@@ -1528,7 +1539,15 @@ function spawnMonster(dist) {
     if (p) {
       placeMonster(p.x, p.z, _hL.x, _hL.z);
       monster.root.visible = true;
-      stuckTime = 0;
+      stuckTime = 0; relocPending = false;
+      return;
+    }
+    // Grid is fine but the player's spot is unreachable: still land on walkable mapped floor.
+    const k = nav.nearestFreeCell(_hL.x - _fL.x * dist, _hL.z - _fL.z * dist, dist);
+    if (k >= 0) {
+      placeMonster(nav.centerX(k), nav.centerZ(k), _hL.x, _hL.z);
+      monster.root.visible = true;
+      stuckTime = 0; relocPending = false;
       return;
     }
   }
@@ -1536,7 +1555,7 @@ function spawnMonster(dist) {
   _v.set(-_fL.x, 0, -_fL.z).applyAxisAngle(UP, rand(-0.7, 0.7));
   placeMonster(_hL.x + _v.x * dist, _hL.z + _v.z * dist, _hL.x, _hL.z);
   monster.root.visible = true;
-  stuckTime = 0;
+  stuckTime = 0; relocPending = false;
 }
 
 function startRound() {
@@ -1582,9 +1601,14 @@ function updateMonster(dt) {
   const looking = _v.dot(headFwd) > 0.2;
 
   // Leash (open space only): if you've outrun it and aren't looking, it's suddenly behind you again.
-  if (!nav.ok && dist > CFG.leashDistance && !looking) { spawnMonster(CFG.spawnDistance + 1); return; }
+  // (Not after a scan swap emptied the grid: nav.version > 0 in XR → wait for the next grid.)
+  if (!nav.ok && (room.source !== 'xr' || nav.version === 0) && dist > CFG.leashDistance && !looking) { spawnMonster(CFG.spawnDistance + 1); return; }
   // Stuck behind something with no route for a while → reappear somewhere that does have one.
-  if (nav.ok && stuckTime > CFG.stuckRespawn && !looking) { spawnMonster(CFG.spawnDistance); return; }
+  // Scan changed under him: if his spot is now solid / outside the floor, relocate once unseen.
+  // Never against a stale grid: a pending rebuild re-validates on landing (navSeen).
+  if (nav.ok && nav.version !== navSeen) { navSeen = nav.version; relocPending = !nav.passable(_mL.x, _mL.z); }
+  if (relocPending && nav.passable(_mL.x, _mL.z)) relocPending = false;   // he walked out himself
+  if (nav.ok && (stuckTime > CFG.stuckRespawn || relocPending) && !looking && !gridStale(dt)) { spawnMonster(CFG.spawnDistance); return; }
 
   // Lurches: random bursts of speed, more likely as the round goes on.
   if (lurchTime > 0) lurchTime -= dt;
@@ -1604,8 +1628,9 @@ function updateMonster(dt) {
     const step = Math.min(speed * dt, wp.mode === 'direct' ? dist : sl + speed * dt);
     // Final lunge: within arm's reach with a clear line, ignore the body-radius margin.
     const lunge = dist < 1.0 && nav.lineFree(_mL.x, _mL.z, _hL.x, _hL.z, true, nav.cell);
-    const [nx, nz] = wp.mode === 'escape' ? [_mL.x + sx * step, _mL.z + sz * step]
-      : nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge);
+    // Escape (inside a margin) collides with real geometry and unscanned space too: it walked
+    // straight through walls / dead space to a free cell up to 3 m away on the far side.
+    const [nx, nz] = nav.move(_mL.x, _mL.z, sx * step, sz * step, lunge || wp.mode === 'escape');
     moved = Math.hypot(nx - _mL.x, nz - _mL.z);
     faceX = sx; faceZ = sz;
     _mL.x = nx; _mL.z = nz;
@@ -1660,6 +1685,14 @@ function loop(time, frame) {
   const dt = Math.min(clock.getDelta(), 0.05);
   stateTime += dt;
 
+  // Pull this frame's HMD pose into `camera` FIRST (three.js otherwise does it inside render()):
+  // room sensing (nav rebuild centre), locomotion and the monster all use the current head position.
+  if (renderer.xr.isPresenting) {
+    dolly.updateMatrixWorld(true);
+    renderer.xr.updateCamera(camera);
+  }
+
+
   // Room sensing: pull detected planes/meshes, rebuild the nav grid when they change.
   if (frame && renderer.xr.isPresenting && !window.__fakeXR) {
     xrTime += dt;
@@ -1676,13 +1709,6 @@ function loop(time, frame) {
     room.update(dt, toRoom(_v, _hL));
   }
 
-  // Pull this frame's HMD pose into `camera` now (three.js otherwise does it inside
-  // render()), so locomotion and the monster use the current head position.
-  if (renderer.xr.isPresenting) {
-    dolly.updateMatrixWorld(true);
-    renderer.xr.updateCamera(camera);
-  }
-
   const inp = readInput(dt);
 
   if (state === 'playing') {
@@ -1691,7 +1717,7 @@ function loop(time, frame) {
     updateHead();
 
     updateFlashlightPosition();
-    if (monsterOn && needSpawn && (room.source !== 'xr' || room.nav.ok || xrTime > 1.5)) {
+    if (monsterOn && needSpawn && (room.source !== 'xr' || ((room.nav.ok || xrTime > 1.5) && !gridStale(dt)))) {
       needSpawn = false;
       spawnMonster(CFG.spawnDistance);
       hud.show('IT KNOWS', 'you are here', room.summary(), { panel: false, duration: 3 });
@@ -2696,13 +2722,26 @@ function _syncFloorProxies() {
       _syncProxy(f.mesh);
     }
   }
-  for (const [rec, f] of floorSources) {
-    if (f.stamp === proxyStamp) continue;
-    f.mesh.geometry.dispose();
-    floorSources.delete(rec);              // its proxy is dropped by the stale sweep
-  }
+  floorSources.forEach(_sweepFloor);
 }
 
+// Map.forEach with module-level callbacks: `for (const [k, v] of map)` allocates an entry array and an
+// iterator result per element, every frame (steady garbage → periodic GC stutter).
+function _sweepProxy(p, src) {
+  if (p.stamp === proxyStamp) return;
+  spotGroup.remove(p.recv);
+  casterScene.remove(p.cast);
+  beamCasterScene.remove(p.bcast);
+  lightProxies.delete(src);
+}
+function _hideFurnRecv(p, src) {
+  if (p.recv.visible && src.userData.__furn === true) { p.recv.visible = false; _thruHidden.push(p.recv); }
+}
+function _sweepFloor(f, rec) {
+  if (f.stamp === proxyStamp) return;
+  f.mesh.geometry.dispose();
+  floorSources.delete(rec);              // its proxy is dropped by the stale sweep
+}
 const _lightConeChange = coneOnChange();        // LIGHT DIAMETER cone, recomputed only when the slider moves
 const _innerLightConeChange = coneOnChange();   // INNER LIGHT DIAMETER cone, likewise
 function renderFlashlightShadow(r) {
@@ -2737,13 +2776,7 @@ function renderFlashlightShadow(r) {
   if (room.occluderGroup) room.occluderGroup.traverse(_syncProxy);
   _syncFloorProxies();
   if (monsterOn && monster.root) monster.root.traverse(_syncProxy);   // MONSTER OFF: no proxies, no per-frame traverse
-  for (const [src, p] of lightProxies) {
-    if (p.stamp === proxyStamp) continue;
-    spotGroup.remove(p.recv);
-    casterScene.remove(p.cast);
-    beamCasterScene.remove(p.bcast);
-    lightProxies.delete(src);
-  }
+  lightProxies.forEach(_sweepProxy);
 
   // 3. Depth pass (once per frame, not per eye; XR camera override off for it).
   const xrEnabled = r.xr.enabled;
@@ -2795,9 +2828,7 @@ function renderFlashlightShadow(r) {
     // SHINE THRU FURNITURE: hide furniture receivers in the visibility pass —
     // the surface behind them fills their pixels, so they inherit its light.
     if (flashThruFurniture) {
-      for (const [src, p] of lightProxies) {
-        if (p.recv.visible && src.userData.__furn === true) { p.recv.visible = false; _thruHidden.push(p.recv); }
-      }
+      lightProxies.forEach(_hideFurnRecv);
     }
     spotGroup.visible = true;
     r.setRenderTarget(visRT);
@@ -2886,9 +2917,8 @@ function createSettingsPanel() {
   settingsPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 1.036 * SETTINGS_H / 758), mat);   // same metres-per-pixel as before
   settingsPanel.renderOrder = 3000;
   settingsPanel.layers.set(LAYER_UI);
-  settingsPanel.position.set(0, -0.28, -1.1);   // slightly below view center, ~1m ahead
   settingsPanel.visible = false;
-  camera.add(settingsPanel);
+  scene.add(settingsPanel);   // world-fixed: placed in front of the HMD on each open (placeSettingsPanel)
 
   updateSettingsPanel();
 }
@@ -2962,6 +2992,16 @@ function updateSettingsPanel() {
   settingsTex.needsUpdate = true;
 }
 
+// Pin the panel in world space 1 m in front of the head, facing it. Reads camera.matrixWorld
+// as-is (XR eye poses live there; never recomputed here). Same mesh/layer => visible in both eyes.
+const _panelPos = new THREE.Vector3(), _panelQuat = new THREE.Quaternion(), _panelScl = new THREE.Vector3();
+function placeSettingsPanel() {
+  camera.matrixWorld.decompose(_panelPos, _panelQuat, _panelScl);
+  settingsPanel.quaternion.copy(_panelQuat);
+  settingsPanel.position.set(0, 0, -1).applyQuaternion(_panelQuat).add(_panelPos);
+  settingsPanel.updateMatrixWorld(true);
+}
+
 function toggleSettingsPanel() {
   // Flags flip first so a rendering hiccup can never leave the game stuck.
   settingsPanelOpen = !settingsPanelOpen;
@@ -2969,6 +3009,7 @@ function toggleSettingsPanel() {
 
   try {
     if (!settingsPanel) createSettingsPanel();
+    if (settingsPanelOpen) placeSettingsPanel();
     settingsPanel.visible = settingsPanelOpen;
 
     if (settingsPanelOpen) {

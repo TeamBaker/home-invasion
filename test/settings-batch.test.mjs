@@ -38,7 +38,7 @@ test('BEAM GLOW steps by 1 (keyboard + stick); every other slider keeps its step
 
 test('MONSTER setting: persisted toggle row, trigger/enter only, gates AI + render + audio', () => {
   assert.ok(main.includes("localStorage.getItem('mrh-monster')"));
-  assert.match(main, /let monsterOn = _storedMonster === null \? true : _storedMonster === '1'/);
+  assert.match(main, /let monsterOn = _storedMonster === null \? false : _storedMonster === '1'/);
   assert.ok(main.includes("{ text: 'MONSTER: ' + (monsterOn ? 'ON' : 'OFF'), y: 988 }"));
   assert.equal((main.match(/else if \(settingsCursor === 16\) toggleMonster\(\);/g) || []).length, 2, 'Enter + trigger');
   assert.ok(!/settingsCursor === 16\) \{/.test(main) && !/row === 16\) \{/.test(main), 'no slider branch on row 16');
@@ -70,7 +70,7 @@ test('FLASHLIGHT MODE persists (new key), restored at the end of boot; every fla
   }
 });
 
-test('version stamp is shadow77 everywhere in index.html', () => {
+test('version stamp is shadow84 everywhere in index.html', () => {
   const stamps = new Set(html.match(/v=shadow\d+/g));
-  assert.deepEqual([...stamps], ['v=shadow77']);
+  assert.deepEqual([...stamps], ['v=shadow84']);
 });

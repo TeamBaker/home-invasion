@@ -27,6 +27,18 @@ const FURNITURE_MESH_SKIP = new Set([...DOOR_LABELS, 'floor', 'ceiling', 'wall',
 export const DOOR_SIDE = 0.1;    // m of jamb/trim either side of a door frame that also counts as doorway
 export const DOOR_TOP = 0.05;    // m above the frame top
 export const REBUILD_INTERVAL = 0.5;   // s — at most this often while the scan keeps changing
+export const POSE_BUDGET = 4;           // known planes whose pose is re-polled per frame (round-robin)
+
+/**
+ * Time-slice for the per-plane pose poll: slot `i` of `n` unchanged planes is due on frame `tick` iff
+ * i ≡ tick (mod stride), stride = ceil(n / budget). Every plane is polled once per `stride` frames,
+ * about `budget` per frame, never a burst; n <= budget polls everything each frame (small scans unchanged).
+ */
+export function poseDue(i, tick, n, budget = POSE_BUDGET) {
+  if (!(n > budget)) return true;
+  const stride = Math.ceil(n / budget);
+  return i % stride === tick % stride;
+}
 
 // ───────────── frame access (guarded) ─────────────
 
@@ -286,7 +298,12 @@ export function classifyPlanes(recs) {
 
   // Floor: labelled floor planes, else the lowest big up-facing horizontal plane near y=0.
   let floors = horiz.filter((r) => r.label === 'floor');
-  if (!floors.length) {
+  if (floors.length) {
+    // Multi-storey scans label every level's floor 'floor'. Keep only the level the player stands on:
+    // the cluster nearest the local-floor origin (y = 0). Averaging storeys put floorY in mid-air.
+    const f0 = floors.reduce((a, r) => (Math.abs(r.y) < Math.abs(a.y) ? r : a));
+    floors = floors.filter((r) => Math.abs(r.y - f0.y) < 0.5);
+  } else {
     const big = horiz.filter((r) => !isCeil(r) && !r.label && polyArea(r.pts) > 1).sort((a, b) => a.y - b.y);
     if (big.length && big[0].y < 0.3) floors = big.filter((r) => Math.abs(r.y - big[0].y) < 0.12);
   }
@@ -585,7 +602,20 @@ function sameMesh(rec, mesh, label, m) {
   return sameArray(rec.vCopy, mesh.vertices) && sameArray(rec.iCopy, mesh.indices);
 }
 
-const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02;
+const moved = (a, m) => Math.abs(a[12] - m[12]) + Math.abs(a[13] - m[13]) + Math.abs(a[14] - m[14]) > 0.02
+  || Math.abs(a[0] - m[0]) + Math.abs(a[2] - m[2]) + Math.abs(a[8] - m[8]) + Math.abs(a[10] - m[10]) > 0.01;   // yaw ~0.3°+
+
+// Records whose key left `set`, removed from `map` and returned (null if none). Map.forEach with a
+// module-level callback: `for (const [k, v] of map)` allocates per element, every XR frame.
+let _gSet = null, _gMap = null, _gOut = null;
+function _gone(rec, key) { if (!_gSet.has(key)) { (_gOut ||= []).push(rec); _gMap.delete(key); } }
+function takeGone(map, set) {
+  _gSet = set; _gMap = map; _gOut = null;
+  map.forEach(_gone);
+  const out = _gOut;
+  _gSet = _gMap = _gOut = null;
+  return out;
+}
 
 // ───────────── the model ─────────────
 export class RoomModel {
@@ -646,9 +676,13 @@ export class RoomModel {
       // Planes that left the set. If the runtime re-issued one as a new XRPlane with
       // bit-identical data this frame, its record is carried over (see below); the rest
       // are dropped after the scan, exactly as before.
-      let gone = null;
-      for (const [key, rec] of this.planes) if (!set.has(key)) { (gone ||= []).push(rec); this.planes.delete(key); }
+      let gone = takeGone(this.planes, set);
+      let slot = 0;
       for (const plane of set) {
+        // Known plane, polygon unchanged: its pose is re-polled on a budgeted round-robin, not every
+        // frame (each getPose allocates an XRPose + transform + matrix: steady garbage → GC stutter).
+        const known = this.planes.get(plane);
+        if (known && known.changed === plane.lastChangedTime && !poseDue(slot++, d.framesRead, d.planesInFrame, POSE_BUDGET)) continue;
         const space = planeSpace(plane);
         const pose = space && frame.getPose(space, refSpace);
         if (!pose) { d.poseMisses++; continue; }
@@ -680,11 +714,17 @@ export class RoomModel {
         d.meshModuleActive = !!meshes;
         d.meshesInFrame = meshes ? meshes.size ?? [...meshes].length : 0;
         if (meshes) {
-          let gone = null;   // as for planes: identical re-issued meshes keep their record (and caches)
-          for (const [key, rec] of this.meshes) if (!meshes.has(key)) { (gone ||= []).push(rec); this.meshes.delete(key); }
+          let gone = takeGone(this.meshes, meshes);   // as for planes: identical re-issued meshes keep their record (and caches)
+          let mslot = 0;
           for (const mesh of meshes) {
             const rec = this.meshes.get(mesh);
-            if (rec && rec.changed === mesh.lastChangedTime) continue;
+            if (rec && rec.changed === mesh.lastChangedTime) {
+              // Same budgeted pose poll as planes: when Quest re-localises, every pose in the reference space
+              // moves. A mesh frozen at its first pose drifts off the planes (red nav tiles on open floor).
+              if (!poseDue(mslot++, d.framesRead, d.meshesInFrame, POSE_BUDGET)) continue;
+              const p = frame.getPose(mesh.meshSpace, refSpace);
+              if (!p || !moved(rec.matrix, p.transform.matrix)) continue;   // moved: falls through, new record
+            }
             const pose = frame.getPose(mesh.meshSpace, refSpace);
             if (!pose) continue;
             const label = String(mesh.semanticLabel || '').toLowerCase();
