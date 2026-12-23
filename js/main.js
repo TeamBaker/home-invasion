@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { RoomSense } from '#room';
 import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
+import { makeLaptopCode } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -1783,7 +1784,7 @@ const MODE_TEXT = {
 detectMode().then((m) => {
   mode = m;
   startBtn.disabled = false;
-  startBtn.textContent = 'START SURVIVAL';
+  startBtn.textContent = 'ENTER VR';
   modeInfo.textContent = MODE_TEXT[m];
   if (!window.isSecureContext) modeInfo.textContent += ' (WebXR needs HTTPS or localhost.)';
 });
@@ -1830,6 +1831,13 @@ startBtn.addEventListener('click', async () => {
     modeInfo.textContent = `Could not start ${mode}: ${err.message}`;
   }
 });
+
+// Laptop option: shows a fresh random code. Display only; no pairing/network yet.
+document.getElementById('laptop').addEventListener('click', () => {
+  document.getElementById('laptop-code').textContent = makeLaptopCode();
+  overlay.classList.add('laptop');
+});
+document.getElementById('laptop-back').addEventListener('click', () => overlay.classList.remove('laptop'));
 
 function onSessionEnded() {
   state = 'menu';

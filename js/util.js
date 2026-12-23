@@ -81,3 +81,12 @@ export function distSeg(px, pz, ax, az, bx, bz, out) {
   if (out) out.t = t;
   return Math.hypot(px - cx, pz - cz);
 }
+
+export const LAPTOP_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export function makeLaptopCode(len = 6) {
+  const n = LAPTOP_CODE_ALPHABET.length;           // 32 divides 256: no modulo bias
+  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  let s = '';
+  for (const b of bytes) s += LAPTOP_CODE_ALPHABET[b % n];
+  return s;
+}
