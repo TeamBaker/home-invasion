@@ -42,3 +42,22 @@ h1 {
   93% { opacity: .3; } 95% { opacity: .7; }
 }
 #mode-info .err { color: #ff4040; }
+
+#laptop {
+  font: bold 16px/1 Georgia, serif; letter-spacing: .15em; margin-top: 14px;
+  padding: 12px 30px; cursor: pointer;
+  color: #ddd; background: transparent; border: 2px solid #666; border-radius: 4px;
+}
+#laptop:hover { border-color: #c00; color: #fff; }
+#laptop-view { display: none; }
+#overlay.laptop > :not(#laptop-view):not(h1) { display: none; }
+#overlay.laptop #laptop-view { display: block; }
+#laptop-view h2 { margin: 24px 0 12px; color: #999; font-size: 16px; letter-spacing: .3em; }
+#laptop-code {
+  font: bold clamp(48px, 14vw, 120px)/1.1 "Courier New", monospace; letter-spacing: .15em;
+  color: #fff; margin-bottom: 32px; user-select: all;
+}
+#laptop-back {
+  font: bold 16px/1 Georgia, serif; letter-spacing: .15em; padding: 12px 30px; cursor: pointer;
+  color: #ddd; background: transparent; border: 2px solid #666; border-radius: 4px;
+}
