@@ -57,6 +57,10 @@ h1 {
   font: bold clamp(48px, 14vw, 120px)/1.1 "Courier New", monospace; letter-spacing: .15em;
   color: #fff; margin-bottom: 32px; user-select: all;
 }
+#laptop-server {
+  font: bold 20px/1 "Courier New", monospace; letter-spacing: .25em;
+  color: #aaa; margin: -16px 0 32px;
+}
 #laptop-back {
   font: bold 16px/1 Georgia, serif; letter-spacing: .15em; padding: 12px 30px; cursor: pointer;
   color: #ddd; background: transparent; border: 2px solid #666; border-radius: 4px;

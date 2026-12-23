@@ -90,3 +90,44 @@ export function makeLaptopCode(len = 6) {
   for (const b of bytes) s += LAPTOP_CODE_ALPHABET[b % n];
   return s;
 }
+
+// Computer registry ("existent computers"). Only the ENTER LAPTOP view creates computers for now.
+// Persisted as JSON [{code, server}] under COMPUTERS_KEY; `storage` is localStorage (or a stand-in).
+export const COMPUTERS_KEY = 'mrh-computers';
+export function loadComputers(storage) {
+  let list;
+  try { list = JSON.parse(storage.getItem(COMPUTERS_KEY) || '[]'); } catch (_) { list = []; }
+  if (!Array.isArray(list)) return [];
+  return list.filter((c) => c && typeof c.code === 'string' && Number.isInteger(c.server));
+}
+export function findComputer(storage, code) {
+  return loadComputers(storage).find((c) => c.code === code) || null;
+}
+// Returns the computer for `code`, creating it (stable random 4-digit server number, unique in the
+// registry) if it does not exist yet. An existing code is reused as-is: never duplicated or renumbered.
+export function registerComputer(storage, code, rand = Math.random) {
+  const list = loadComputers(storage);
+  const hit = list.find((c) => c.code === code);
+  if (hit) return hit;
+  const used = new Set(list.map((c) => c.server));
+  let server;
+  do server = 1000 + Math.floor(rand() * 9000); while (used.has(server) && used.size < 9000);
+  const comp = { code, server };
+  list.push(comp);
+  storage.setItem(COMPUTERS_KEY, JSON.stringify(list));
+  return comp;
+}
+// Code entry: cycle one slot's character through LAPTOP_CODE_ALPHABET (dir +1 / -1, wraps).
+export function cycleCodeChar(ch, dir) {
+  const n = LAPTOP_CODE_ALPHABET.length;
+  const i = Math.max(0, LAPTOP_CODE_ALPHABET.indexOf(ch));
+  return LAPTOP_CODE_ALPHABET[(i + dir + n) % n];
+}
+// Connect validation. `connected` is the session-only Map code -> connection. Unknown code:
+// { ok: false } and nothing changes. Known code: { ok: true, computer, already } where `already`
+// means a connection (and its screen panel) exists, so the caller must not spawn another.
+export function connectComputer(connected, storage, code) {
+  const computer = findComputer(storage, code);
+  if (!computer) return { ok: false };
+  return { ok: true, computer, already: connected.has(code) };
+}
