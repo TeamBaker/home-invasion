@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { RoomSense } from '#room';
 import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
+import { makeLaptopCode, registerComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -628,6 +629,7 @@ addEventListener('keydown', (e) => {
 
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
+    if (settingsComputerKey(e)) return;   // tab row / COMPUTERS tab / code entry (MAIN rows below unchanged)
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
       settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, SETTINGS_LAST_ROW);
       updateSettingsPanel();
@@ -1211,6 +1213,14 @@ let settingsTriggerWasDown = false;
 let saveScanStatus = '';       // SAVE SCAN row feedback ('' = normal label)
 let saveScanBusy = false;
 let saveScanTimer = 0;
+// COMPUTERS tab (shadow90). settingsCursor === -1 is the tab row above row 0 (MAIN | COMPUTERS); the
+// MAIN rows' own logic never produces -1 (it clamps at 0) and never sees it (settingsComputerInput
+// consumes all input while the cursor is on the tab row, on the COMPUTERS tab or in code entry).
+let settingsTab = 'main';              // 'main' | 'computers'
+let computerEntry = null;              // code entry view: { slots: [6 chars], slot, error } or null
+let computerStatus = '';               // COMPUTERS tab status line (text only, not a row)
+const computerScreens = new Map();     // session-only connections: code -> 3D screen panel mesh
+let settingsTabBar = null, settingsTabCtx = null, settingsTabTex = null;
 
 // SAVE SCAN: serialize what Quest reported (room.model) and POST it to <origin>/upload (server.py).
 async function saveScan() {
@@ -1337,7 +1347,7 @@ function readInput(dt) {
       // Left X button (xr-standard index 4) toggles the room overlay.
       if (gp && src.handedness === 'left') {
         const down = !!gp.buttons[4]?.pressed;
-        if (down && !debugBtnWasDown) toggleDebug();
+        if (down && !debugBtnWasDown && !(computerEntry && settingsComputerInput('cancel'))) toggleDebug();   // X cancels code entry
         debugBtnWasDown = down;
       }
 
@@ -1350,7 +1360,7 @@ function readInput(dt) {
 
         // Trigger press (buttons[0]) selects the highlighted row
         const triggerDown = !!gp.buttons[0]?.pressed;
-        if (triggerDown && !settingsTriggerWasDown && settingsPanelOpen) {
+        if (triggerDown && !settingsTriggerWasDown && settingsPanelOpen && !settingsComputerInput('select')) {
           if (settingsCursor === 0) toggleFlashlightMode();
           else if (settingsCursor === 5) {
             flashBeam = !flashBeam;
@@ -1370,7 +1380,7 @@ function readInput(dt) {
         settingsTriggerWasDown = triggerDown;
 
         // Thumbstick navigation: up/down = cursor, left/right = brightness (row 1)
-        if (settingsPanelOpen && gp.axes.length >= 4) {
+        if (settingsPanelOpen && gp.axes.length >= 4 && !settingsComputerStick(gp.axes[2], gp.axes[3])) {
           const stickX = gp.axes[2];
           const stickY = gp.axes[3];
           const stickMoved = Math.abs(stickY) > 0.3 || Math.abs(stickX) > 0.3;
@@ -1783,7 +1793,7 @@ const MODE_TEXT = {
 detectMode().then((m) => {
   mode = m;
   startBtn.disabled = false;
-  startBtn.textContent = 'START SURVIVAL';
+  startBtn.textContent = 'ENTER VR';
   modeInfo.textContent = MODE_TEXT[m];
   if (!window.isSecureContext) modeInfo.textContent += ' (WebXR needs HTTPS or localhost.)';
 });
@@ -1830,6 +1840,16 @@ startBtn.addEventListener('click', async () => {
     modeInfo.textContent = `Could not start ${mode}: ${err.message}`;
   }
 });
+
+// Laptop option: shows a fresh random code and registers it as a computer (mrh-computers registry;
+// an existing code is reused with its server number). No network yet: VR can connect to it by code.
+document.getElementById('laptop').addEventListener('click', () => {
+  const comp = registerComputer(localStorage, makeLaptopCode());
+  document.getElementById('laptop-code').textContent = comp.code;
+  document.getElementById('laptop-server').textContent = 'SERVER ' + comp.server;
+  overlay.classList.add('laptop');
+});
+document.getElementById('laptop-back').addEventListener('click', () => overlay.classList.remove('laptop'));
 
 function onSessionEnded() {
   state = 'menu';
@@ -2935,6 +2955,7 @@ function createSettingsPanel() {
   settingsPanel.layers.set(LAYER_UI);
   settingsPanel.visible = false;
   scene.add(settingsPanel);   // world-fixed: placed in front of the HMD on each open (placeSettingsPanel)
+  createSettingsTabBar();
 
   updateSettingsPanel();
 }
@@ -2943,6 +2964,8 @@ function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
   const W = 512, H = SETTINGS_H;
+  drawSettingsTabBar();
+  if (settingsTab !== 'main') { drawComputersTab(ctx, W, H); return; }
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -3022,6 +3045,8 @@ function toggleSettingsPanel() {
   // Flags flip first so a rendering hiccup can never leave the game stuck.
   settingsPanelOpen = !settingsPanelOpen;
   turnSuppressed = settingsPanelOpen;
+  settingsTab = 'main';      // every open starts on MAIN, as before; a half-typed code is dropped
+  computerEntry = null;
 
   try {
     if (!settingsPanel) createSettingsPanel();
@@ -3036,6 +3061,228 @@ function toggleSettingsPanel() {
   } catch (err) {
     console.warn('settings panel error:', err);
   }
+}
+
+// ------------------------- COMPUTERS tab (shadow90) -------------------------
+// One input path for controllers and keyboard: act = 'up' | 'down' | 'left' | 'right' | 'select' |
+// 'cancel' | one typed code character (keyboard only). Returns true when it consumed the input; false
+// hands it to the unchanged MAIN-row logic (MAIN rows 0..21, or Escape closing the panel).
+function settingsComputerInput(act) {
+  if (computerEntry) {
+    const e = computerEntry;
+    if (act === 'left' || act === 'right') e.slot = clamp(e.slot + (act === 'right' ? 1 : -1), 0, e.slots.length - 1);
+    else if (act === 'up' || act === 'down') { e.slots[e.slot] = cycleCodeChar(e.slots[e.slot], act === 'up' ? 1 : -1); e.error = ''; }
+    else if (act === 'select') submitComputerCode();
+    else if (act === 'cancel') computerEntry = null;
+    else if (act.length === 1 && LAPTOP_CODE_ALPHABET.includes(act)) {
+      e.slots[e.slot] = act;
+      e.slot = Math.min(e.slots.length - 1, e.slot + 1);
+      e.error = '';
+    }
+    updateSettingsPanel();
+    return true;                                   // code entry owns every input
+  }
+  if (settingsCursor < 0) {                        // tab row
+    if (act === 'cancel') return false;            // Escape still closes the panel
+    if (act === 'left' || act === 'right') settingsTab = settingsTab === 'main' ? 'computers' : 'main';
+    else if (act === 'down') settingsCursor = 0;   // row 0 of the current tab
+    updateSettingsPanel();
+    return true;
+  }
+  if (settingsTab === 'computers') {               // one button row: ADD COMPUTER
+    if (act === 'cancel') return false;
+    if (act === 'up') settingsCursor = -1;
+    else if (act === 'select') computerEntry = { slots: ['A', 'A', 'A', 'A', 'A', 'A'], slot: 0, error: '' };
+    updateSettingsPanel();
+    return true;
+  }
+  if (act === 'up' && settingsCursor === 0) {      // MAIN row 0: up steps onto the tab row
+    settingsCursor = -1;
+    updateSettingsPanel();
+    return true;
+  }
+  return false;
+}
+
+const COMPUTER_KEY_ACTS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'select', Escape: 'cancel' };
+function settingsComputerKey(e) {
+  let act = COMPUTER_KEY_ACTS[e.code];
+  if (!act && computerEntry && e.key && e.key.length === 1) act = e.key.toUpperCase();
+  if (!act) return !!computerEntry;               // entry swallows other keys
+  return settingsComputerInput(act);
+}
+
+// Right stick while the panel is open. Consumes the stick (returns true) on the tab row, the COMPUTERS
+// tab and in code entry, plus the single "up from MAIN row 0" edge; otherwise the MAIN stick block runs
+// exactly as before. Edge-triggered with the same 0.3 dead zone / settingsStickWasZero latch.
+function settingsComputerStick(sx, sy) {
+  const moved = Math.abs(sy) > 0.3 || Math.abs(sx) > 0.3;
+  const edge = moved && settingsStickWasZero;
+  const act = Math.abs(sy) > Math.abs(sx) ? (sy < 0 ? 'up' : 'down') : (sx > 0 ? 'right' : 'left');
+  const owns = computerEntry || settingsCursor < 0 || settingsTab === 'computers';
+  if (!owns && !(edge && act === 'up' && settingsCursor === 0)) return false;
+  if (edge) { settingsComputerInput(act); settingsStickWasZero = false; }
+  else if (!moved) settingsStickWasZero = true;
+  settingsDownHeld = settingsDownAcc = 0;          // MAIN hold-repeat timers restart from rest
+  settingsSideDir = 0; settingsSideHeld = settingsSideAcc = 0;
+  return true;
+}
+
+function submitComputerCode() {
+  const code = computerEntry.slots.join('');
+  const res = connectComputer(computerScreens, localStorage, code);
+  if (!res.ok) { computerEntry.error = 'NO COMPUTER WITH THAT CODE'; return; }
+  if (!res.already) computerScreens.set(code, spawnComputerScreen(res.computer));
+  computerStatus = (res.already ? 'ALREADY CONNECTED ' : 'CONNECTED ') + code + ' - SERVER ' + res.computer.server;
+  computerEntry = null;
+}
+
+// The connected computer's screen: its own world-fixed canvas quad (not part of the settings panel),
+// placed upright 1.5 m in front of the head at connect time; further computers step 0.7 m to the right.
+function spawnComputerScreen(comp) {
+  const cv = document.createElement('canvas');
+  cv.width = 512; cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = 'rgba(4, 12, 24, 0.92)';
+  g.strokeStyle = '#4af';
+  g.lineWidth = 4;
+  g.beginPath();
+  g.roundRect(6, 6, 500, 244, 14);
+  g.fill();
+  g.stroke();
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = 'rgba(160, 210, 255, 0.8)';
+  g.font = '600 26px monospace';
+  g.fillText('COMPUTER ' + comp.code, 256, 50);
+  g.fillStyle = '#fff';
+  g.font = 'bold 72px monospace';
+  g.fillText('SERVER ' + comp.server, 256, 136);
+  g.fillStyle = '#6f6';
+  g.font = '600 24px monospace';
+  g.fillText('CONNECTED', 256, 214);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.6, 0.3),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthTest: false, depthWrite: false }),
+  );
+  mesh.name = 'computer-screen-' + comp.code;
+  mesh.renderOrder = 900;                          // under the HUD (1000) and the settings panel (3000)
+  mesh.layers.set(LAYER_UI);
+  camera.matrixWorld.decompose(_panelPos, _panelQuat, _panelScl);
+  mesh.rotation.set(0, new THREE.Euler().setFromQuaternion(_panelQuat, 'YXZ').y, 0);
+  mesh.position.set(0.7 * computerScreens.size, 0, -1.5).applyEuler(mesh.rotation).add(_panelPos);
+  scene.add(mesh);
+  mesh.updateMatrixWorld(true);
+  return mesh;
+}
+
+// Tab bar: its own small canvas quad parented just above the settings panel's top edge, so the MAIN
+// card (SETTINGS_H, row positions) is untouched.
+const TAB_H = 72;
+function createSettingsTabBar() {
+  const cv = document.createElement('canvas');
+  cv.width = 512; cv.height = TAB_H;
+  settingsTabCtx = cv.getContext('2d');
+  settingsTabTex = new THREE.CanvasTexture(cv);
+  const h = 0.7 * TAB_H / 512;
+  settingsTabBar = new THREE.Mesh(new THREE.PlaneGeometry(0.7, h),
+    new THREE.MeshBasicMaterial({ map: settingsTabTex, transparent: true, depthTest: false, depthWrite: false }));
+  settingsTabBar.position.y = 1.036 * SETTINGS_H / 758 / 2 + h / 2 + 0.01;
+  settingsTabBar.renderOrder = 3000;
+  settingsTabBar.layers.set(LAYER_UI);
+  settingsPanel.add(settingsTabBar);               // follows the panel's placement and visibility
+}
+
+function drawSettingsTabBar() {
+  if (!settingsTabCtx) return;
+  const g = settingsTabCtx, W = 512;
+  g.clearRect(0, 0, W, TAB_H);
+  const tabs = [['MAIN', 'main'], ['COMPUTERS', 'computers']];
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (let i = 0; i < 2; i++) {
+    const x = 8 + i * 252, active = settingsTab === tabs[i][1];
+    g.fillStyle = active ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.85)';
+    g.strokeStyle = active && settingsCursor < 0 ? '#ff6' : 'rgba(255, 255, 255, 0.25)';
+    g.lineWidth = active && settingsCursor < 0 ? 4 : 2;
+    g.beginPath();
+    g.roundRect(x, 6, 244, TAB_H - 12, 12);
+    g.fill();
+    g.stroke();
+    g.fillStyle = active ? '#fff' : 'rgba(255, 255, 255, 0.55)';
+    g.font = '600 28px monospace';
+    g.fillText(tabs[i][0], x + 122, TAB_H / 2);
+  }
+  settingsTabTex.needsUpdate = true;
+}
+
+function drawComputersTab(ctx, W, H) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(8, 8, W - 16, H - 16, 14);
+  ctx.fill();
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (!computerEntry) {
+    if (settingsCursor === 0) {                    // the one button row
+      ctx.fillStyle = 'rgba(255, 255, 0, 0.25)';
+      ctx.strokeStyle = '#ff6';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(24, 60 - 26, W - 48, 52, 10);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = settingsCursor === 0 ? '#fff' : 'rgba(255, 255, 255, 0.85)';
+    ctx.font = '600 30px monospace';
+    ctx.fillText('ADD COMPUTER', W / 2, 60);
+    ctx.fillStyle = 'rgba(160, 255, 160, 0.85)';   // status line: text only, never selectable
+    ctx.font = '600 20px monospace';
+    ctx.fillText(computerStatus || (computerScreens.size ? computerScreens.size + ' CONNECTED' : 'NOT CONNECTED'), W / 2, 118);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = '15px monospace';
+    ctx.fillText('trigger: add computer - stick up: tabs', W / 2, 160);
+    ctx.fillText('Y: close', W / 2, 184);
+  } else {
+    const e = computerEntry;
+    ctx.fillStyle = '#fff';
+    ctx.font = '600 30px monospace';
+    ctx.fillText('COMPUTER CODE', W / 2, 60);
+    const bw = 64, gap = 12, x0 = (W - (6 * bw + 5 * gap)) / 2;
+    for (let i = 0; i < 6; i++) {
+      const x = x0 + i * (bw + gap), sel = i === e.slot;
+      ctx.fillStyle = sel ? 'rgba(255, 255, 0, 0.25)' : 'rgba(255, 255, 255, 0.08)';
+      ctx.strokeStyle = sel ? '#ff6' : 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = sel ? 4 : 2;
+      ctx.beginPath();
+      ctx.roundRect(x, 130, bw, 96, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 64px monospace';
+      ctx.fillText(e.slots[i], x + bw / 2, 180);
+      if (sel) {                                   // up / down cycle markers
+        ctx.fillStyle = '#ff6';
+        ctx.beginPath(); ctx.moveTo(x + bw / 2, 104); ctx.lineTo(x + bw / 2 - 12, 120); ctx.lineTo(x + bw / 2 + 12, 120); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(x + bw / 2, 252); ctx.lineTo(x + bw / 2 - 12, 236); ctx.lineTo(x + bw / 2 + 12, 236); ctx.fill();
+      }
+    }
+    if (e.error) {
+      ctx.fillStyle = '#f55';
+      ctx.font = '600 24px monospace';
+      ctx.fillText(e.error, W / 2, 292);
+    }
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = '15px monospace';
+    ctx.fillText('stick L/R: slot - stick U/D: character', W / 2, 334);
+    ctx.fillText('trigger: connect - X: cancel', W / 2, 358);
+    ctx.fillText('desktop: arrows or type - Enter - Esc', W / 2, 382);
+  }
+  settingsTex.needsUpdate = true;
 }
 
 // Debug handle for console-driven verification (renderer + visibility RTs).
