@@ -178,7 +178,7 @@ test('code entry: cycle/move slots, unknown code errors and spawns nothing, know
   p.input('select');
   p.input('up');                                   // slot 0: 0 -> 1
   p.input('select');
-  assert.equal(p.st().computerEntry.error, 'NO COMPUTER WITH THAT CODE');
+  assert.equal(p.st().computerEntry.error, 'NO COMPUTER WITH THAT CODE (ENTERED 100000)');
   assert.equal(spawned.length, 0);
   assert.equal(computerScreens.size, 0);
   assert.equal(p.st().computerStatus, '');

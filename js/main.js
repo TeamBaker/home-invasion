@@ -16,7 +16,7 @@ import * as THREE from 'three';
 import { RoomSense } from '#room';
 import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
-import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET } from '#util';
+import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET, loadComputers } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -1344,15 +1344,19 @@ function readInput(dt) {
   if (session) {
     for (const src of session.inputSources) {
       const gp = src.gamepad;
-      // Left X button (xr-standard index 4) toggles the room overlay.
-      if (gp && src.handedness === 'left') {
+      // Left X button (xr-standard index 4) toggles the room overlay. Controllers only (thumbstick
+      // present): a tracked hand listed with the same handedness would reset the edge latch every frame.
+      if (gp && src.handedness === 'left' && gp.axes.length >= 4) {
         const down = !!gp.buttons[4]?.pressed;
         if (down && !debugBtnWasDown && !(computerEntry && settingsComputerInput('cancel'))) toggleDebug();   // X cancels code entry
         debugBtnWasDown = down;
       }
 
-      // Settings panel handling for right controller
-      if (gp && src.handedness === 'right') {
+      // Settings panel handling for right controller. Controllers only (thumbstick present): Quest can
+      // list a tracked right hand next to the controller, and its unpressed buttons would reset
+      // settingsTriggerWasDown / settingsBtnWasDown each frame, turning one held press into a press
+      // on every frame (code entry opened and then self-submitted '000000').
+      if (gp && src.handedness === 'right' && gp.axes.length >= 4) {
         // Y button (buttons[5]) toggles the settings panel
         const btn5Down = !!gp.buttons[5]?.pressed;
         if (btn5Down && !settingsBtnWasDown) toggleSettingsPanel();
@@ -3114,15 +3118,17 @@ function settingsComputerKey(e) {
 
 // Right stick while the panel is open. Consumes the stick (returns true) on the tab row, the COMPUTERS
 // tab and in code entry, plus the single "up from MAIN row 0" edge; otherwise the MAIN stick block runs
-// exactly as before. Edge-triggered with the same 0.3 dead zone / settingsStickWasZero latch.
+// exactly as before. Edge-triggered at the same 0.3 dead zone; the settingsStickWasZero latch re-arms
+// only once the stick is back under 0.15 (hysteresis), so a stick settling around 0.3 is one step.
 function settingsComputerStick(sx, sy) {
   const moved = Math.abs(sy) > 0.3 || Math.abs(sx) > 0.3;
+  const rest = Math.abs(sy) < 0.15 && Math.abs(sx) < 0.15;
   const edge = moved && settingsStickWasZero;
   const act = Math.abs(sy) > Math.abs(sx) ? (sy < 0 ? 'up' : 'down') : (sx > 0 ? 'right' : 'left');
   const owns = computerEntry || settingsCursor < 0 || settingsTab === 'computers';
   if (!owns && !(edge && act === 'up' && settingsCursor === 0)) return false;
   if (edge) { settingsComputerInput(act); settingsStickWasZero = false; }
-  else if (!moved) settingsStickWasZero = true;
+  else if (rest) settingsStickWasZero = true;
   settingsDownHeld = settingsDownAcc = 0;          // MAIN hold-repeat timers restart from rest
   settingsSideDir = 0; settingsSideHeld = settingsSideAcc = 0;
   return true;
@@ -3131,7 +3137,7 @@ function settingsComputerStick(sx, sy) {
 function submitComputerCode() {
   const code = computerEntry.slots.join('');
   const res = connectComputer(computerScreens, localStorage, code);
-  if (!res.ok) { computerEntry.error = 'NO COMPUTER WITH THAT CODE'; return; }
+  if (!res.ok) { computerEntry.error = 'NO COMPUTER WITH THAT CODE (ENTERED ' + code + ')'; return; }
   if (!res.already) computerScreens.set(code, spawnComputerScreen(res.computer));
   computerStatus = (res.already ? 'ALREADY CONNECTED ' : 'CONNECTED ') + code + ' - SERVER ' + res.computer.server;
   computerEntry = null;
@@ -3216,6 +3222,13 @@ function drawSettingsTabBar() {
   settingsTabTex.needsUpdate = true;
 }
 
+// Not-connected status line (diagnostic): which codes THIS device's registry holds.
+function computerRegisteredLine() {
+  const list = loadComputers(localStorage);
+  if (!list.length) return 'NONE REGISTERED ON THIS DEVICE';
+  return 'REGISTERED ' + (list.length === 1 ? list[0].code : list.length + ' COMPUTERS');
+}
+
 function drawComputersTab(ctx, W, H) {
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
@@ -3242,7 +3255,7 @@ function drawComputersTab(ctx, W, H) {
     ctx.fillText('ADD COMPUTER', W / 2, 60);
     ctx.fillStyle = 'rgba(160, 255, 160, 0.85)';   // status line: text only, never selectable
     ctx.font = '600 20px monospace';
-    ctx.fillText(computerStatus || (computerScreens.size ? computerScreens.size + ' CONNECTED' : 'NOT CONNECTED'), W / 2, 118);
+    ctx.fillText(computerStatus || (computerScreens.size ? computerScreens.size + ' CONNECTED' : computerRegisteredLine()), W / 2, 118);
     ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
     ctx.font = '15px monospace';
     ctx.fillText('trigger: add computer - stick up: tabs', W / 2, 160);
