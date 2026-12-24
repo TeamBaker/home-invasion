@@ -82,12 +82,15 @@ export function distSeg(px, pz, ax, az, bx, bz, out) {
   return Math.hypot(px - cx, pz - cz);
 }
 
-export const LAPTOP_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const LAPTOP_CODE_ALPHABET = '0123456789';
 export function makeLaptopCode(len = 6) {
-  const n = LAPTOP_CODE_ALPHABET.length;           // 32 divides 256: no modulo bias
-  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  // Rejection sampling: 256 = 25*10 + 6, so bytes 250..255 would favour digits 0-5; accept only b < 250.
   let s = '';
-  for (const b of bytes) s += LAPTOP_CODE_ALPHABET[b % n];
+  while (s.length < len) {
+    for (const b of crypto.getRandomValues(new Uint8Array(len * 2))) {
+      if (b < 250 && s.length < len) s += LAPTOP_CODE_ALPHABET[b % 10];
+    }
+  }
   return s;
 }
 
@@ -98,7 +101,13 @@ export function loadComputers(storage) {
   let list;
   try { list = JSON.parse(storage.getItem(COMPUTERS_KEY) || '[]'); } catch (_) { list = []; }
   if (!Array.isArray(list)) return [];
-  return list.filter((c) => c && typeof c.code === 'string' && Number.isInteger(c.server));
+  // Legacy (shadow90) alphanumeric codes can never be entered or matched with digit slots: drop them.
+  return list.filter((c) => c && typeof c.code === 'string' && /^\d{6}$/.test(c.code) && Number.isInteger(c.server));
+}
+// The laptop view's one stable computer: the first registered one, or a new one only when the
+// registry is empty. Repeated calls (and reloads) always return the same code + server number.
+export function laptopComputer(storage, rand = Math.random) {
+  return loadComputers(storage)[0] || registerComputer(storage, makeLaptopCode(), rand);
 }
 export function findComputer(storage, code) {
   return loadComputers(storage).find((c) => c.code === code) || null;

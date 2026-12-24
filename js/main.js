@@ -16,7 +16,7 @@ import * as THREE from 'three';
 import { RoomSense } from '#room';
 import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
-import { makeLaptopCode, registerComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET } from '#util';
+import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -1844,7 +1844,7 @@ startBtn.addEventListener('click', async () => {
 // Laptop option: shows a fresh random code and registers it as a computer (mrh-computers registry;
 // an existing code is reused with its server number). No network yet: VR can connect to it by code.
 document.getElementById('laptop').addEventListener('click', () => {
-  const comp = registerComputer(localStorage, makeLaptopCode());
+  const comp = laptopComputer(localStorage);
   document.getElementById('laptop-code').textContent = comp.code;
   document.getElementById('laptop-server').textContent = 'SERVER ' + comp.server;
   overlay.classList.add('laptop');
@@ -3092,7 +3092,7 @@ function settingsComputerInput(act) {
   if (settingsTab === 'computers') {               // one button row: ADD COMPUTER
     if (act === 'cancel') return false;
     if (act === 'up') settingsCursor = -1;
-    else if (act === 'select') computerEntry = { slots: ['A', 'A', 'A', 'A', 'A', 'A'], slot: 0, error: '' };
+    else if (act === 'select') computerEntry = { slots: ['0', '0', '0', '0', '0', '0'], slot: 0, error: '' };
     updateSettingsPanel();
     return true;
   }
