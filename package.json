@@ -13,6 +13,7 @@
     "#input": "./js/input.js",
     "#noise": "./js/noise.js",
     "#qmath": "./js/qmath.js",
-    "#util": "./js/util.js"
+    "#util": "./js/util.js",
+    "#gait": "./js/gait.js"
   }
 }

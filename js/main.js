@@ -16,6 +16,9 @@ import * as THREE from 'three';
 import { RoomSense } from '#room';
 import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#flashlight';
 import { serializeScan } from '#scandump';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { plantPhases, stanceSpeed, speedToTimeScale, crossedPlant } from '#gait';
+import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET, loadComputers } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -398,40 +401,17 @@ class HorrorAudio {
 const audio = new HorrorAudio(listener);
 
 // ───────────────────────────── monster ─────────────────────────────
-// Deterministic per-position noise so shared vertices (seams) move together → no cracks.
-function distort(geo, amount) {
-  const p = geo.attributes.position;
-  const h = (x, y, z, s) => {
-    const v = Math.sin(x * 127.1 + y * 311.7 + z * 74.7 + s) * 43758.5453;
-    return (v - Math.floor(v)) - 0.5;
-  };
-  for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
-    const kx = Math.round(x * 1e4) / 1e4, ky = Math.round(y * 1e4) / 1e4, kz = Math.round(z * 1e4) / 1e4;
-    p.setXYZ(i, x + h(kx, ky, kz, 1) * amount, y + h(kx, ky, kz, 2) * amount, z + h(kx, ky, kz, 3) * amount);
-  }
-  geo.computeVertexNormals();
-  return geo;
-}
-
 const MON_TOP_LIGHT = 0.8, MON_SIDE_LIGHT = 0.5;   // owner's natural-light numbers: from above 80%, from the sides 50% (light intensities)
-const MON_SKIN = 0x4a2814;                           // dark, murky greenish red (red base, olive undertone)
+const MON_GLB = 'assets/monster_man.glb';
+const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
+const MON_MIN_SPEED = 0.05;                        // m/s below which the walk pauses (hold pose, no marching in place)
+const MON_SCRAMBLE = 1.8;                          // frantic close-range grab: clip played this much faster
 
+// Rigged realistic man (GLB, Mixamo skeleton, one in-place limp-walk loop). Facing +Z, feet at y=0, ~1.9 m native.
 class Monster {
   constructor() {
-    const skin = new THREE.MeshStandardMaterial({
-      color: MON_SKIN, roughness: 0.95, metalness: 0, flatShading: true,
-    });
-    const limb = (len, rTop, rBot, seg = 6) => {
-      const g = new THREE.CylinderGeometry(rTop, rBot, len, seg, 4);
-      g.translate(0, -len / 2, 0);
-      return new THREE.Mesh(distort(g, 0.012), skin);
-    };
-
-    // Built facing +Z with feet at y=0 (Object3D convention).
     this.root = new THREE.Group();
-    this.body = new THREE.Group();
-    this.root.add(this.body);
+    this.ready = false;
     // Natural-light rig, parented so it travels with him (invisible root => lights skipped). Lights + targets live in root space.
     this.rig = [[MON_TOP_LIGHT, 0, 3, 0], [MON_SIDE_LIGHT, -3, 1, 0], [MON_SIDE_LIGHT, 3, 1, 0]].map(([k, x, y, z]) => {
       const l = new THREE.DirectionalLight(0xffffff, k);
@@ -440,164 +420,80 @@ class Monster {
       this.root.add(l, l.target);
       return l;
     });
-    this.root.scale.set(0.65, 0.75, 0.65);   // shorter guy, slim build: height kept, width narrowed to fit his slim nav body (0.12 m radius)
 
-    const hipY = 1.24;
-    this.hips = new THREE.Group();
-    this.hips.position.y = hipY;
-    this.body.add(this.hips);
-
-    // Legs — thigh + shin, knees bend backward.
-    this.legs = [];
-    for (const side of [-1, 1]) {
-      const thigh = new THREE.Group();
-      thigh.position.x = 0.11 * side;
-      this.hips.add(thigh);
-      thigh.add(limb(0.62, 0.055, 0.035));
-      const knee = new THREE.Group();
-      knee.position.y = -0.62;
-      thigh.add(knee);
-      knee.add(limb(0.6, 0.035, 0.02));
-      const foot = new THREE.Mesh(distort(new THREE.BoxGeometry(0.06, 0.03, 0.22, 2, 1, 3).translate(0, 0, 0.07), 0.01), skin);
-      foot.position.y = -0.61;
-      knee.add(foot);
-      this.legs.push({ thigh, knee });
-    }
-
-    // Spine — hunched forward.
-    this.spine = new THREE.Group();
-    this.spine.rotation.x = 0.38;
-    this.hips.add(this.spine);
-    const torsoGeo = new THREE.CylinderGeometry(0.17, 0.08, 0.85, 7, 6);
-    torsoGeo.translate(0, 0.425, 0);
-    torsoGeo.scale(1, 1, 0.55);
-    this.spine.add(new THREE.Mesh(distort(torsoGeo, 0.045), skin));
-    // Vertebrae poking out of the back.
-    for (let i = 0; i < 7; i++) {
-      const v = new THREE.Mesh(new THREE.SphereGeometry(0.025 + Math.random() * 0.012, 5, 4), skin);
-      v.position.set(0, 0.1 + i * 0.11, -0.075 - Math.sin(i / 6 * Math.PI) * 0.03);
-      this.spine.add(v);
-    }
-
-    // Neck + head, cocked at a wrong angle.
-    const neck = new THREE.Group();
-    neck.position.set(0.02, 0.84, 0.02);
-    neck.rotation.set(0.5, 0, -0.15);
-    this.spine.add(neck);
-    neck.add(limb(0.32, 0.03, 0.045).rotateX(Math.PI)); // limb hangs down; flip so it points up
-    this.head = new THREE.Group();
-    this.head.position.y = 0.32;
-    neck.add(this.head);
-    this.headBase = new THREE.Euler(-0.75, 0.1, 0.38);
-    this.head.rotation.copy(this.headBase);
-
-    const skull = new THREE.SphereGeometry(0.14, 10, 8);
-    skull.scale(0.8, 1.4, 0.9);
-    const skullMesh = new THREE.Mesh(distort(skull, 0.03), skin);
-    skullMesh.position.y = 0.13;
-    this.head.add(skullMesh);
-
-    // Mismatched human eyes: procedural sclera / iris / pupil texture, lit like skin (no emissive, no glow).
-    const eyeTex = (() => {
-      const c = document.createElement('canvas'); c.width = 256; c.height = 128;
-      const g = c.getContext('2d');
-      g.fillStyle = '#e4ddd2'; g.fillRect(0, 0, 256, 128);                       // sclera
-      g.strokeStyle = 'rgba(150,40,35,0.35)'; g.lineWidth = 1;                    // faint veins
-      for (let i = 0; i < 14; i++) { const a = i / 14 * 6.283, cx = 64 + 40 * Math.cos(a), cy = 64 + 40 * Math.sin(a); g.beginPath(); g.moveTo(cx, cy); g.lineTo(64 + 18 * Math.cos(a + 0.1), 64 + 18 * Math.sin(a + 0.1)); g.stroke(); }
-      const ring = g.createRadialGradient(64, 64, 8, 64, 64, 27);                // iris (front of sphere = u 0.25)
-      ring.addColorStop(0, '#6b4a22'); ring.addColorStop(0.7, '#4a3016'); ring.addColorStop(1, '#1e140a');
-      g.fillStyle = ring; g.beginPath(); g.arc(64, 64, 27, 0, 6.283); g.fill();
-      g.fillStyle = '#050403'; g.beginPath(); g.arc(64, 64, 11, 0, 6.283); g.fill();   // pupil
-      const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
-    })();
-    const eyeMat = new THREE.MeshStandardMaterial({ map: eyeTex, roughness: 0.25, metalness: 0 });
-    for (const [x, r] of [[-0.045, 0.024], [0.05, 0.015]]) {
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), eyeMat);
-      eye.position.set(x, 0.17 + (x > 0 ? -0.012 : 0), 0.105);
-      this.head.add(eye);
-    }
-
+    // Scare-anchor alignment point; re-parented onto the head bone once the model has loaded.
     this.face = new THREE.Object3D();
-    this.face.position.set(0, 0.15, 0.12);
-    this.head.add(this.face);
-
-    // Arms — too long, asymmetric, hands with spindly fingers.
-    this.arms = [];
-    for (const side of [-1, 1]) {
-      const shoulder = new THREE.Group();
-      shoulder.position.set(0.19 * side, 0.78 + (side > 0 ? 0.05 : -0.03), 0);
-      shoulder.rotation.z = 0.12 * side;
-      this.spine.add(shoulder);
-      const upperLen = 0.6 + (side > 0 ? 0.08 : 0);
-      shoulder.add(limb(upperLen, 0.04, 0.03));
-      const elbow = new THREE.Group();
-      elbow.position.y = -upperLen;
-      shoulder.add(elbow);
-      elbow.add(limb(0.62, 0.03, 0.018));
-      const hand = new THREE.Group();
-      hand.position.y = -0.62;
-      elbow.add(hand);
-      for (let i = 0; i < 4; i++) {
-        const f = limb(0.2 + Math.random() * 0.09, 0.011, 0.003, 4);
-        f.rotation.set(-0.25, 0, (i - 1.5) * 0.2);
-        hand.add(f);
-      }
-      this.arms.push({ shoulder, elbow, hand, side });
-    }
+    this.face.position.set(0, 1.7, 0.1);
+    this.root.add(this.face);
 
     this.root.add(audio.voice);
-    audio.voice.position.y = 0.8;
+    audio.voice.position.y = 1.6;
 
-    this.phase = 0;
-    this.lastStep = 0;
+    this.mixer = null;
+    this.action = null;
+    this.clipSpeed = 0;      // ground speed (m/s) the clip implies at timeScale 1
+    this.plants = [];        // loop phases [0,1) where a foot lands
+    this.scale = 0;          // smoothed mixer timeScale
+    this.lastPhase = 0;
     this.reach = 0;
-    this.twitch = new THREE.Vector3();
-    this.twitchTimer = 2;
   }
 
-  // speed in m/s, dist to player in metres (for reaching), dt in seconds.
+  // Async, never throws: on failure he just stays hidden (monster defaults OFF, boot must not hang).
+  async load() {
+    try {
+      const gltf = await new GLTFLoader().loadAsync(MON_GLB);
+      const model = gltf.scene;
+      const bones = {};
+      model.traverse((o) => {
+        if (o.isBone) bones[o.name.replace('mixamorig:', 'mixamorig')] = o;   // GLTFLoader strips ':' from node names
+        if (o.isMesh) o.frustumCulled = false;   // animated: the bind-pose bounds would cull him
+      });
+      this.root.add(model);
+      setRenderOrder(this.root, ORDER_MONSTER);
+      const head = bones.mixamorigHead;
+      if (head) { head.add(this.face); this.face.position.set(0, 0.1, 0.1); }
+      const clip = gltf.animations[0];
+      this.mixer = new THREE.AnimationMixer(model);
+      this.action = this.mixer.clipAction(clip);
+      this.action.play();
+      this._probe(model, bones, clip.duration);
+      this.ready = true;
+    } catch (e) {
+      console.warn('monster model failed to load; he stays hidden', e);
+    }
+  }
+
+  // Sample the clip once: foot plants (footstep phases) and the ground speed it implies.
+  _probe(model, bones, dur) {
+    const feet = [bones.mixamorigLeftFoot, bones.mixamorigRightFoot].filter(Boolean);
+    const n = MON_CLIP_SAMPLES, v = new THREE.Vector3();
+    this.root.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
+    const ys = feet.map(() => new Array(n)), zs = feet.map(() => new Array(n));
+    for (let i = 0; i < n; i++) {
+      this.mixer.setTime(dur * i / n);
+      model.updateMatrixWorld(true);
+      feet.forEach((f, k) => { f.getWorldPosition(v).applyMatrix4(inv); ys[k][i] = v.y; zs[k][i] = v.z; });
+    }
+    this.plants = feet.flatMap((_, k) => plantPhases(ys[k])).sort((a, b) => a - b);
+    const sp = feet.map((_, k) => stanceSpeed(ys[k], zs[k], dur / n));
+    this.clipSpeed = sp.length ? sp.reduce((a, b) => a + b, 0) / sp.length : 0;
+    if (!(this.clipSpeed > 0.1)) this.clipSpeed = CFG.stride / 0.5;   // degenerate probe: fall back to a sane gait
+    this.mixer.setTime(0);
+    this.lastPhase = 0;
+  }
+
+  // speed in m/s (real ground speed), dist to player in metres, dt in seconds; frantic = close-range grab scramble.
   animate(dt, speed, dist, frantic = false) {
-    // Gait
-    this.phase += (speed * dt / CFG.stride) * Math.PI;
-    const s = Math.sin(this.phase), c = Math.cos(this.phase);
-    const swing = 0.45 * clamp(speed / 0.8, 0.4, 1.4);
-    this.legs[0].thigh.rotation.x = s * swing;
-    this.legs[1].thigh.rotation.x = -s * swing;
-    this.legs[0].knee.rotation.x = Math.max(0, c) * 0.9;
-    this.legs[1].knee.rotation.x = Math.max(0, -c) * 0.9;
-    this.body.position.y = -Math.abs(c) * 0.05;
-    this.body.rotation.z = s * 0.06;
-    this.spine.rotation.y = s * 0.12;
-
-    const step = Math.floor(this.phase / Math.PI);
-    if (step !== this.lastStep) { this.lastStep = step; audio.footstep(); }
-
-    // Arms: dangle and swing, then rise to grab as it gets close.
-    const targetReach = frantic ? 1 : clamp((3.5 - dist) / 2.5, 0, 1);
-    this.reach += (targetReach - this.reach) * (1 - Math.exp(-3 * dt));
-    for (const a of this.arms) {
-      const armSwing = (a.side < 0 ? -s : s) * 0.3;
-      const grabTwitch = Math.sin(performance.now() * 0.02 + a.side) * 0.08 * this.reach;
-      a.shoulder.rotation.x = -0.38 + THREE.MathUtils.lerp(-0.1 + armSwing, -1.5 + grabTwitch, this.reach);
-      a.elbow.rotation.x = THREE.MathUtils.lerp(-0.25, -0.05, this.reach);
-      a.hand.rotation.x = THREE.MathUtils.lerp(0, -0.4, this.reach);
-    }
-
-    // Head: sharp random twitches that ease back.
-    this.twitchTimer -= dt;
-    if (this.twitchTimer <= 0) {
-      this.twitch.set(rand(-0.4, 0.4), rand(-0.7, 0.7), rand(-0.9, 0.9));
-      this.twitchTimer = frantic ? 0.05 : rand(1.2, 4.5);
-    }
-    this.twitch.multiplyScalar(Math.exp(-6 * dt));
-    this.head.rotation.set(
-      this.headBase.x + this.twitch.x,
-      this.headBase.y + this.twitch.y,
-      this.headBase.z + this.twitch.z,
-    );
-    // Occasional one-frame glitch squash.
-    if (Math.random() < (frantic ? 0.3 : 0.01)) this.body.scale.set(rand(0.85, 1.2), rand(0.95, 1.05), 1);
-    else this.body.scale.set(1, 1, 1);
+    if (!this.ready) return;
+    const target = frantic ? MON_SCRAMBLE : speedToTimeScale(speed, this.clipSpeed);
+    this.scale += (target - this.scale) * (1 - Math.exp(-12 * dt));
+    if (target === 0 && this.scale < 0.02) { this.scale = 0; return; }   // stationary: hold the pose
+    this.mixer.update(dt * this.scale);
+    const dur = this.action.getClip().duration;
+    const phase = (this.action.time % dur) / dur;
+    if (crossedPlant(this.lastPhase, phase, this.plants)) audio.footstep();
+    this.lastPhase = phase;
   }
 }
 
@@ -606,6 +502,7 @@ scene.add(monster.root);
 monster.root.visible = false;
 setRenderOrder(monster.root, ORDER_MONSTER);
 registerRendered(monster.root, () => monsterOn);   // the main bad guy: rendered, gets the pixel FX
+monster.load();                                    // async; skinned subtree gets its render order inside load()
 
 // ───────────────────────────── room sensing ─────────────────────────────
 const room = new RoomSense(dolly);
@@ -628,6 +525,7 @@ addEventListener('keydown', (e) => {
 
   // While the panel is open, arrows/Enter drive the panel instead of the game.
   if (settingsPanelOpen) {
+    if (settingsComputerKey(e)) return;   // tab row / COMPUTERS tab / code entry (MAIN rows below unchanged)
     if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
       settingsCursor = clamp(settingsCursor + (e.code === 'ArrowUp' ? -1 : 1), 0, SETTINGS_LAST_ROW);
       updateSettingsPanel();
@@ -976,8 +874,12 @@ function adjustPixelSize(dir) {
 // them; cells nothing draws on stay 0 (world). Independent of FLASHLIGHT MODE. Cost: one extra,
 // low-resolution, colour-flat draw of the occluder set per eye (no lighting, no stencil).
 const PIXEL_MASK_VERT = `
+  #include <skinning_pars_vertex>
   void main() {
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    #include <skinbase_vertex>
+    #include <begin_vertex>
+    #include <skinning_vertex>
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
   }
 `;
 const PIXEL_MASK_FRAG = `
@@ -990,11 +892,22 @@ let pixelMaskRT = null, pixelMaskScene = null, pixelMaskWorldMat = null, pixelMa
 const pixelMaskProxies = new Map();   // source mesh -> mask proxy mesh
 let pixelMaskStamp = 0;
 const _maskClearColor = new THREE.Color();
+// Depth/mask/receiver proxies of a SKINNED source must be SkinnedMesh sharing its skeleton (the bone texture),
+// or they would draw the bind pose. Shader skinning is picked automatically for SkinnedMesh.
+function _makeProxy(src, mat) {
+  if (!src.isSkinnedMesh) return new THREE.Mesh(src.geometry, mat);
+  const m = new THREE.SkinnedMesh(src.geometry, mat);
+  m.bind(src.skeleton, src.bindMatrix);
+  m.frustumCulled = false;
+  m.updateMatrixWorld = _noRaycast;   // matrixWorld is copied from the source each frame
+  return m;
+}
+function _syncSkin(m, src) { if (src.isSkinnedMesh) m.bindMatrixInverse.copy(src.bindMatrixInverse); }
 function _maskSync(src, isObj, isCaster) {   // isObj: rendered-or-furniture cell; isCaster: furniture, FX-exempt
   if (!src.isMesh || !src.geometry) return;
   let m = pixelMaskProxies.get(src);
   if (!m) {
-    m = new THREE.Mesh(src.geometry, pixelMaskWorldMat);
+    m = _makeProxy(src, pixelMaskWorldMat);
     m.matrixAutoUpdate = false;
     m.matrixWorldAutoUpdate = false;
     m.raycast = _noRaycast;
@@ -1004,6 +917,7 @@ function _maskSync(src, isObj, isCaster) {   // isObj: rendered-or-furniture cel
   if (m.geometry !== src.geometry) m.geometry = src.geometry;
   m.userData.stamp = pixelMaskStamp;
   m.matrixWorld.copy(src.matrixWorld);
+  _syncSkin(m, src);
   m.material = isCaster ? pixelMaskCasterMat : isObj ? pixelMaskObjMat : pixelMaskWorldMat;
   m.visible = _worldVisible(src);
 }
@@ -1211,6 +1125,14 @@ let settingsTriggerWasDown = false;
 let saveScanStatus = '';       // SAVE SCAN row feedback ('' = normal label)
 let saveScanBusy = false;
 let saveScanTimer = 0;
+// COMPUTERS tab (shadow90). settingsCursor === -1 is the tab row above row 0 (MAIN | COMPUTERS); the
+// MAIN rows' own logic never produces -1 (it clamps at 0) and never sees it (settingsComputerInput
+// consumes all input while the cursor is on the tab row, on the COMPUTERS tab or in code entry).
+let settingsTab = 'main';              // 'main' | 'computers'
+let computerEntry = null;              // code entry view: { slots: [6 chars], slot, error } or null
+let computerStatus = '';               // COMPUTERS tab status line (text only, not a row)
+const computerScreens = new Map();     // session-only connections: code -> 3D screen panel mesh
+let settingsTabBar = null, settingsTabCtx = null, settingsTabTex = null;
 
 // SAVE SCAN: serialize what Quest reported (room.model) and POST it to <origin>/upload (server.py).
 async function saveScan() {
@@ -1334,15 +1256,19 @@ function readInput(dt) {
   if (session) {
     for (const src of session.inputSources) {
       const gp = src.gamepad;
-      // Left X button (xr-standard index 4) toggles the room overlay.
-      if (gp && src.handedness === 'left') {
+      // Left X button (xr-standard index 4) toggles the room overlay. Controllers only (thumbstick
+      // present): a tracked hand listed with the same handedness would reset the edge latch every frame.
+      if (gp && src.handedness === 'left' && gp.axes.length >= 4) {
         const down = !!gp.buttons[4]?.pressed;
-        if (down && !debugBtnWasDown) toggleDebug();
+        if (down && !debugBtnWasDown && !(computerEntry && settingsComputerInput('cancel'))) toggleDebug();   // X cancels code entry
         debugBtnWasDown = down;
       }
 
-      // Settings panel handling for right controller
-      if (gp && src.handedness === 'right') {
+      // Settings panel handling for right controller. Controllers only (thumbstick present): Quest can
+      // list a tracked right hand next to the controller, and its unpressed buttons would reset
+      // settingsTriggerWasDown / settingsBtnWasDown each frame, turning one held press into a press
+      // on every frame (code entry opened and then self-submitted '000000').
+      if (gp && src.handedness === 'right' && gp.axes.length >= 4) {
         // Y button (buttons[5]) toggles the settings panel
         const btn5Down = !!gp.buttons[5]?.pressed;
         if (btn5Down && !settingsBtnWasDown) toggleSettingsPanel();
@@ -1350,7 +1276,7 @@ function readInput(dt) {
 
         // Trigger press (buttons[0]) selects the highlighted row
         const triggerDown = !!gp.buttons[0]?.pressed;
-        if (triggerDown && !settingsTriggerWasDown && settingsPanelOpen) {
+        if (triggerDown && !settingsTriggerWasDown && settingsPanelOpen && !settingsComputerInput('select')) {
           if (settingsCursor === 0) toggleFlashlightMode();
           else if (settingsCursor === 5) {
             flashBeam = !flashBeam;
@@ -1370,7 +1296,7 @@ function readInput(dt) {
         settingsTriggerWasDown = triggerDown;
 
         // Thumbstick navigation: up/down = cursor, left/right = brightness (row 1)
-        if (settingsPanelOpen && gp.axes.length >= 4) {
+        if (settingsPanelOpen && gp.axes.length >= 4 && !settingsComputerStick(gp.axes[2], gp.axes[3])) {
           const stickX = gp.axes[2];
           const stickY = gp.axes[3];
           const stickMoved = Math.abs(stickY) > 0.3 || Math.abs(stickX) > 0.3;
@@ -1783,7 +1709,7 @@ const MODE_TEXT = {
 detectMode().then((m) => {
   mode = m;
   startBtn.disabled = false;
-  startBtn.textContent = 'START SURVIVAL';
+  startBtn.textContent = 'ENTER VR';
   modeInfo.textContent = MODE_TEXT[m];
   if (!window.isSecureContext) modeInfo.textContent += ' (WebXR needs HTTPS or localhost.)';
 });
@@ -1830,6 +1756,16 @@ startBtn.addEventListener('click', async () => {
     modeInfo.textContent = `Could not start ${mode}: ${err.message}`;
   }
 });
+
+// Laptop option: shows a fresh random code and registers it as a computer (mrh-computers registry;
+// an existing code is reused with its server number). No network yet: VR can connect to it by code.
+document.getElementById('laptop').addEventListener('click', () => {
+  const comp = laptopComputer(localStorage);
+  document.getElementById('laptop-code').textContent = comp.code;
+  document.getElementById('laptop-server').textContent = 'SERVER ' + comp.server;
+  overlay.classList.add('laptop');
+});
+document.getElementById('laptop-back').addEventListener('click', () => overlay.classList.remove('laptop'));
 
 function onSessionEnded() {
   state = 'menu';
@@ -2677,9 +2613,9 @@ function _syncProxy(src) {
   _isFurn(src);
   let p = lightProxies.get(src);
   if (!p) {
-    const recv = new THREE.Mesh(src.geometry, receiverMat);
-    const cast = new THREE.Mesh(src.geometry, casterMat);
-    const bcast = new THREE.Mesh(src.geometry, casterMat);   // beam-only caster (shadow72: THRU-hidden like cast)
+    const recv = _makeProxy(src, receiverMat);
+    const cast = _makeProxy(src, casterMat);
+    const bcast = _makeProxy(src, casterMat);   // beam-only caster (shadow72: THRU-hidden like cast)
     for (const m of [recv, cast, bcast]) {
       m.matrixAutoUpdate = false;
       m.matrixWorldAutoUpdate = false;
@@ -2697,6 +2633,7 @@ function _syncProxy(src) {
   p.recv.matrixWorld.copy(src.matrixWorld);
   p.cast.matrixWorld.copy(src.matrixWorld);
   p.bcast.matrixWorld.copy(src.matrixWorld);
+  _syncSkin(p.recv, src); _syncSkin(p.cast, src); _syncSkin(p.bcast, src);
   // SHINE THRU FURNITURE: furniture still writes its stencil (its pixels lose
   // the darkness using the light of the surface behind them) but never CASTS
   // shadows and is hidden in the visibility pass.
@@ -2935,6 +2872,7 @@ function createSettingsPanel() {
   settingsPanel.layers.set(LAYER_UI);
   settingsPanel.visible = false;
   scene.add(settingsPanel);   // world-fixed: placed in front of the HMD on each open (placeSettingsPanel)
+  createSettingsTabBar();
 
   updateSettingsPanel();
 }
@@ -2943,6 +2881,8 @@ function updateSettingsPanel() {
   if (!settingsCtx) return;
   const ctx = settingsCtx;
   const W = 512, H = SETTINGS_H;
+  drawSettingsTabBar();
+  if (settingsTab !== 'main') { drawComputersTab(ctx, W, H); return; }
 
   ctx.clearRect(0, 0, W, H);
   // Card background
@@ -3022,6 +2962,8 @@ function toggleSettingsPanel() {
   // Flags flip first so a rendering hiccup can never leave the game stuck.
   settingsPanelOpen = !settingsPanelOpen;
   turnSuppressed = settingsPanelOpen;
+  settingsTab = 'main';      // every open starts on MAIN, as before; a half-typed code is dropped
+  computerEntry = null;
 
   try {
     if (!settingsPanel) createSettingsPanel();
@@ -3036,6 +2978,237 @@ function toggleSettingsPanel() {
   } catch (err) {
     console.warn('settings panel error:', err);
   }
+}
+
+// ------------------------- COMPUTERS tab (shadow90) -------------------------
+// One input path for controllers and keyboard: act = 'up' | 'down' | 'left' | 'right' | 'select' |
+// 'cancel' | one typed code character (keyboard only). Returns true when it consumed the input; false
+// hands it to the unchanged MAIN-row logic (MAIN rows 0..21, or Escape closing the panel).
+function settingsComputerInput(act) {
+  if (computerEntry) {
+    const e = computerEntry;
+    if (act === 'left' || act === 'right') e.slot = clamp(e.slot + (act === 'right' ? 1 : -1), 0, e.slots.length - 1);
+    else if (act === 'up' || act === 'down') { e.slots[e.slot] = cycleCodeChar(e.slots[e.slot], act === 'up' ? 1 : -1); e.error = ''; }
+    else if (act === 'select') submitComputerCode();
+    else if (act === 'cancel') computerEntry = null;
+    else if (act.length === 1 && LAPTOP_CODE_ALPHABET.includes(act)) {
+      e.slots[e.slot] = act;
+      e.slot = Math.min(e.slots.length - 1, e.slot + 1);
+      e.error = '';
+    }
+    updateSettingsPanel();
+    return true;                                   // code entry owns every input
+  }
+  if (settingsCursor < 0) {                        // tab row
+    if (act === 'cancel') return false;            // Escape still closes the panel
+    if (act === 'left' || act === 'right') settingsTab = settingsTab === 'main' ? 'computers' : 'main';
+    else if (act === 'down') settingsCursor = 0;   // row 0 of the current tab
+    updateSettingsPanel();
+    return true;
+  }
+  if (settingsTab === 'computers') {               // one button row: ADD COMPUTER
+    if (act === 'cancel') return false;
+    if (act === 'up') settingsCursor = -1;
+    else if (act === 'select') computerEntry = { slots: ['0', '0', '0', '0', '0', '0'], slot: 0, error: '' };
+    updateSettingsPanel();
+    return true;
+  }
+  if (act === 'up' && settingsCursor === 0) {      // MAIN row 0: up steps onto the tab row
+    settingsCursor = -1;
+    updateSettingsPanel();
+    return true;
+  }
+  return false;
+}
+
+const COMPUTER_KEY_ACTS = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'select', Escape: 'cancel' };
+function settingsComputerKey(e) {
+  let act = COMPUTER_KEY_ACTS[e.code];
+  if (!act && computerEntry && e.key && e.key.length === 1) act = e.key.toUpperCase();
+  if (!act) return !!computerEntry;               // entry swallows other keys
+  return settingsComputerInput(act);
+}
+
+// Right stick while the panel is open. Consumes the stick (returns true) on the tab row, the COMPUTERS
+// tab and in code entry, plus the single "up from MAIN row 0" edge; otherwise the MAIN stick block runs
+// exactly as before. Edge-triggered at the same 0.3 dead zone; the settingsStickWasZero latch re-arms
+// only once the stick is back under 0.15 (hysteresis), so a stick settling around 0.3 is one step.
+function settingsComputerStick(sx, sy) {
+  const moved = Math.abs(sy) > 0.3 || Math.abs(sx) > 0.3;
+  const rest = Math.abs(sy) < 0.15 && Math.abs(sx) < 0.15;
+  const edge = moved && settingsStickWasZero;
+  const act = Math.abs(sy) > Math.abs(sx) ? (sy < 0 ? 'up' : 'down') : (sx > 0 ? 'right' : 'left');
+  const owns = computerEntry || settingsCursor < 0 || settingsTab === 'computers';
+  if (!owns && !(edge && act === 'up' && settingsCursor === 0)) return false;
+  if (edge) { settingsComputerInput(act); settingsStickWasZero = false; }
+  else if (rest) settingsStickWasZero = true;
+  settingsDownHeld = settingsDownAcc = 0;          // MAIN hold-repeat timers restart from rest
+  settingsSideDir = 0; settingsSideHeld = settingsSideAcc = 0;
+  return true;
+}
+
+function submitComputerCode() {
+  const code = computerEntry.slots.join('');
+  const res = connectComputer(computerScreens, localStorage, code);
+  if (!res.ok) { computerEntry.error = 'NO COMPUTER WITH THAT CODE (ENTERED ' + code + ')'; return; }
+  if (!res.already) computerScreens.set(code, spawnComputerScreen(res.computer));
+  computerStatus = (res.already ? 'ALREADY CONNECTED ' : 'CONNECTED ') + code + ' - SERVER ' + res.computer.server;
+  computerEntry = null;
+}
+
+// The connected computer's screen: its own world-fixed canvas quad (not part of the settings panel),
+// placed upright 1.5 m in front of the head at connect time; further computers step 0.7 m to the right.
+function spawnComputerScreen(comp) {
+  const cv = document.createElement('canvas');
+  cv.width = 512; cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = 'rgba(4, 12, 24, 0.92)';
+  g.strokeStyle = '#4af';
+  g.lineWidth = 4;
+  g.beginPath();
+  g.roundRect(6, 6, 500, 244, 14);
+  g.fill();
+  g.stroke();
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = 'rgba(160, 210, 255, 0.8)';
+  g.font = '600 26px monospace';
+  g.fillText('COMPUTER ' + comp.code, 256, 50);
+  g.fillStyle = '#fff';
+  g.font = 'bold 72px monospace';
+  g.fillText('SERVER ' + comp.server, 256, 136);
+  g.fillStyle = '#6f6';
+  g.font = '600 24px monospace';
+  g.fillText('CONNECTED', 256, 214);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.6, 0.3),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthTest: false, depthWrite: false }),
+  );
+  mesh.name = 'computer-screen-' + comp.code;
+  mesh.renderOrder = 900;                          // under the HUD (1000) and the settings panel (3000)
+  mesh.layers.set(LAYER_UI);
+  camera.matrixWorld.decompose(_panelPos, _panelQuat, _panelScl);
+  mesh.rotation.set(0, new THREE.Euler().setFromQuaternion(_panelQuat, 'YXZ').y, 0);
+  mesh.position.set(0.7 * computerScreens.size, 0, -1.5).applyEuler(mesh.rotation).add(_panelPos);
+  scene.add(mesh);
+  mesh.updateMatrixWorld(true);
+  return mesh;
+}
+
+// Tab bar: its own small canvas quad parented just above the settings panel's top edge, so the MAIN
+// card (SETTINGS_H, row positions) is untouched.
+const TAB_H = 72;
+function createSettingsTabBar() {
+  const cv = document.createElement('canvas');
+  cv.width = 512; cv.height = TAB_H;
+  settingsTabCtx = cv.getContext('2d');
+  settingsTabTex = new THREE.CanvasTexture(cv);
+  const h = 0.7 * TAB_H / 512;
+  settingsTabBar = new THREE.Mesh(new THREE.PlaneGeometry(0.7, h),
+    new THREE.MeshBasicMaterial({ map: settingsTabTex, transparent: true, depthTest: false, depthWrite: false }));
+  settingsTabBar.position.y = 1.036 * SETTINGS_H / 758 / 2 + h / 2 + 0.01;
+  settingsTabBar.renderOrder = 3000;
+  settingsTabBar.layers.set(LAYER_UI);
+  settingsPanel.add(settingsTabBar);               // follows the panel's placement and visibility
+}
+
+function drawSettingsTabBar() {
+  if (!settingsTabCtx) return;
+  const g = settingsTabCtx, W = 512;
+  g.clearRect(0, 0, W, TAB_H);
+  const tabs = [['MAIN', 'main'], ['COMPUTERS', 'computers']];
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (let i = 0; i < 2; i++) {
+    const x = 8 + i * 252, active = settingsTab === tabs[i][1];
+    g.fillStyle = active ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.85)';
+    g.strokeStyle = active && settingsCursor < 0 ? '#ff6' : 'rgba(255, 255, 255, 0.25)';
+    g.lineWidth = active && settingsCursor < 0 ? 4 : 2;
+    g.beginPath();
+    g.roundRect(x, 6, 244, TAB_H - 12, 12);
+    g.fill();
+    g.stroke();
+    g.fillStyle = active ? '#fff' : 'rgba(255, 255, 255, 0.55)';
+    g.font = '600 28px monospace';
+    g.fillText(tabs[i][0], x + 122, TAB_H / 2);
+  }
+  settingsTabTex.needsUpdate = true;
+}
+
+// Not-connected status line (diagnostic): which codes THIS device's registry holds.
+function computerRegisteredLine() {
+  const list = loadComputers(localStorage);
+  if (!list.length) return 'NONE REGISTERED ON THIS DEVICE';
+  return 'REGISTERED ' + (list.length === 1 ? list[0].code : list.length + ' COMPUTERS');
+}
+
+function drawComputersTab(ctx, W, H) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(8, 8, W - 16, H - 16, 14);
+  ctx.fill();
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (!computerEntry) {
+    if (settingsCursor === 0) {                    // the one button row
+      ctx.fillStyle = 'rgba(255, 255, 0, 0.25)';
+      ctx.strokeStyle = '#ff6';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(24, 60 - 26, W - 48, 52, 10);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = settingsCursor === 0 ? '#fff' : 'rgba(255, 255, 255, 0.85)';
+    ctx.font = '600 30px monospace';
+    ctx.fillText('ADD COMPUTER', W / 2, 60);
+    ctx.fillStyle = 'rgba(160, 255, 160, 0.85)';   // status line: text only, never selectable
+    ctx.font = '600 20px monospace';
+    ctx.fillText(computerStatus || (computerScreens.size ? computerScreens.size + ' CONNECTED' : computerRegisteredLine()), W / 2, 118);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = '15px monospace';
+    ctx.fillText('trigger: add computer - stick up: tabs', W / 2, 160);
+    ctx.fillText('Y: close', W / 2, 184);
+  } else {
+    const e = computerEntry;
+    ctx.fillStyle = '#fff';
+    ctx.font = '600 30px monospace';
+    ctx.fillText('COMPUTER CODE', W / 2, 60);
+    const bw = 64, gap = 12, x0 = (W - (6 * bw + 5 * gap)) / 2;
+    for (let i = 0; i < 6; i++) {
+      const x = x0 + i * (bw + gap), sel = i === e.slot;
+      ctx.fillStyle = sel ? 'rgba(255, 255, 0, 0.25)' : 'rgba(255, 255, 255, 0.08)';
+      ctx.strokeStyle = sel ? '#ff6' : 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = sel ? 4 : 2;
+      ctx.beginPath();
+      ctx.roundRect(x, 130, bw, 96, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 64px monospace';
+      ctx.fillText(e.slots[i], x + bw / 2, 180);
+      if (sel) {                                   // up / down cycle markers
+        ctx.fillStyle = '#ff6';
+        ctx.beginPath(); ctx.moveTo(x + bw / 2, 104); ctx.lineTo(x + bw / 2 - 12, 120); ctx.lineTo(x + bw / 2 + 12, 120); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(x + bw / 2, 252); ctx.lineTo(x + bw / 2 - 12, 236); ctx.lineTo(x + bw / 2 + 12, 236); ctx.fill();
+      }
+    }
+    if (e.error) {
+      ctx.fillStyle = '#f55';
+      ctx.font = '600 24px monospace';
+      ctx.fillText(e.error, W / 2, 292);
+    }
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.font = '15px monospace';
+    ctx.fillText('stick L/R: slot - stick U/D: character', W / 2, 334);
+    ctx.fillText('trigger: connect - X: cancel', W / 2, 358);
+    ctx.fillText('desktop: arrows or type - Enter - Esc', W / 2, 382);
+  }
+  settingsTex.needsUpdate = true;
 }
 
 // Debug handle for console-driven verification (renderer + visibility RTs).

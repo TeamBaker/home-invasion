@@ -8,17 +8,19 @@
   <script type="importmap">
     { "imports": {
       "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-      "#navgrid": "./js/navgrid.js?v=shadow88",
-      "#roommodel": "./js/roommodel.js?v=shadow88",
-      "#simroom": "./js/simroom.js?v=shadow88",
-      "#room": "./js/room.js?v=shadow88",
-      "#flashlight": "./js/flashlight.js?v=shadow88",
-      "#scandump": "./js/scandump.js?v=shadow88",
-      "#audio": "./js/audio.js?v=shadow88",
-      "#input": "./js/input.js?v=shadow88",
-      "#noise": "./js/noise.js?v=shadow88",
-      "#qmath": "./js/qmath.js?v=shadow88",
-      "#util": "./js/util.js?v=shadow88"
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+      "#navgrid": "./js/navgrid.js?v=shadow93",
+      "#roommodel": "./js/roommodel.js?v=shadow93",
+      "#simroom": "./js/simroom.js?v=shadow93",
+      "#room": "./js/room.js?v=shadow93",
+      "#flashlight": "./js/flashlight.js?v=shadow93",
+      "#scandump": "./js/scandump.js?v=shadow93",
+      "#audio": "./js/audio.js?v=shadow93",
+      "#input": "./js/input.js?v=shadow93",
+      "#noise": "./js/noise.js?v=shadow93",
+      "#qmath": "./js/qmath.js?v=shadow93",
+      "#util": "./js/util.js?v=shadow93",
+      "#gait": "./js/gait.js?v=shadow93"
     } }
   </script>
 </head>
@@ -28,6 +30,7 @@
     <p class="tag">Something is in your house. It is walking toward you.</p>
 
     <button id="start" disabled>CHECKING HEADSET…</button>
+    <button id="laptop">ENTER LAPTOP</button>
     <p id="mode-info"></p>
 
     <ul class="help">
@@ -40,8 +43,15 @@
       <li class="desk">Desktop has no room by default — add <b>?simroom</b> to the URL for a simulated one</li>
     </ul>
     <p id="best"></p>
+
+    <section id="laptop-view">
+      <h2>LAPTOP CODE</h2>
+      <div id="laptop-code" aria-live="polite"></div>
+      <div id="laptop-server"></div>
+      <button id="laptop-back">BACK</button>
+    </section>
   </div>
 
-  <script type="module" src="js/main.js?v=shadow88"></script>
+  <script type="module" src="js/main.js?v=shadow93"></script>
 </body>
 </html>
