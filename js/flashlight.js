@@ -193,9 +193,13 @@ export function receiverShaders(cfg = FLASH, opts = {}) {
   const pcfK = pcfWeights(cfg);
   const vertexShader = /* glsl */ `
     varying vec3 vWorld;
+    #include <skinning_pars_vertex>
     void main() {
-      vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      #include <skinbase_vertex>
+      #include <begin_vertex>
+      #include <skinning_vertex>
+      vWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
     }`;
   const fragmentShader = /* glsl */ `
     ${thru ? '#define THRU 1' : ''}
