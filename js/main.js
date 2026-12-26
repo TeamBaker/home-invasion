@@ -469,6 +469,7 @@ class Monster {
         if (o.isMesh) {
           o.frustumCulled = false;   // animated: the bind-pose bounds would cull him
           for (const m of [].concat(o.material)) {
+            m.roughnessMap = null; m.metalnessMap = null;   // baked metallicRoughness texture MULTIPLIES the scalar: strip it so roughness=1 is real
             m.roughness = MON_ROUGHNESS; m.metalness = 0;
             if ('envMapIntensity' in m) m.envMapIntensity = 0;
             if (m.specularIntensity !== undefined) m.specularIntensity = 0;
