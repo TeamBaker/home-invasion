@@ -402,7 +402,7 @@ const audio = new HorrorAudio(listener);
 
 // ───────────────────────────── monster ─────────────────────────────
 const MON_TOP_LIGHT = 2.4, MON_SIDE_LIGHT = 1.5;   // owner ratio top:side = 1.6 (0.8:0.5) scaled x3 so the dark GLB albedo reads
-const MON_GLB = 'assets/monster_man.glb';
+const MON_GLB = `assets/monster_man.glb?v=${BUILD}`;   // build-tagged so the Quest browser cache can't hold a stale asset
 const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
 const MON_MIN_SPEED = 0.05;                        // m/s below which the walk pauses (hold pose, no marching in place)
 const MON_SCRAMBLE = 1.8;                          // frantic close-range grab: clip played this much faster
