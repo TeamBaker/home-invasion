@@ -401,7 +401,7 @@ class HorrorAudio {
 const audio = new HorrorAudio(listener);
 
 // ───────────────────────────── monster ─────────────────────────────
-const MON_TOP_LIGHT = 0.8, MON_SIDE_LIGHT = 0.5;   // owner's natural-light numbers: from above 80%, from the sides 50% (light intensities)
+const MON_TOP_LIGHT = 2.4, MON_SIDE_LIGHT = 1.5;   // owner ratio top:side = 1.6 (0.8:0.5) scaled x3 so the dark GLB albedo reads
 const MON_GLB = 'assets/monster_man.glb';
 const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
 const MON_MIN_SPEED = 0.05;                        // m/s below which the walk pauses (hold pose, no marching in place)
