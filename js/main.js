@@ -577,7 +577,7 @@ class Monster {
       const m = this.selfShadows[i];
       m.visible = show;
       if (!show) continue;
-      const [f, t] = this.feetBones[i];
+      const fb = this.feetBones[i], f = fb[0], t = fb[1];
       f.getWorldPosition(p);
       const floor = this.root.position.y;
       const h = Math.max(p.y - floor - this.footRest, 0);
@@ -597,7 +597,7 @@ class Monster {
       const m = this.shadows[i];
       m.visible = show;
       if (!show) continue;
-      const [f, t] = this.feetBones[i];
+      const fb = this.feetBones[i], f = fb[0], t = fb[1];
       f.getWorldPosition(a);
       if (t) { t.getWorldPosition(b); a.x = (a.x + b.x) * 0.5; a.z = (a.z + b.z) * 0.5; }   // centre between ankle and toe
       const floor = this.root.position.y;
@@ -825,6 +825,8 @@ let receiverMatStruct = null;   // structure class: never blurred   // SHINE THR
 const lightProxies = new Map();  // source mesh → { recv, cast, stamp }
 let proxyStamp = 0;
 let visFrameStamp = 0;
+// Permanent debug hook (window.__game.perf): cumulative per-pass renderer.render() invocations; calls/tris = last frame's renderer.info totals.
+const perf = { frames: 0, main: 0, pixel: 0, pixelMask: 0, flashDepth: 0, beamDepth: 0, flashVis: 0, blur: 0, calls: 0, tris: 0 };
 const _thruHidden = [];          // reused per frame (no per-frame allocation)
 
 // ===================== PIXEL SIZE =====================
@@ -1055,6 +1057,7 @@ const _maskSweep = (m, src) => {
   pixelMaskProxies.delete(src);
 };
 function renderPixelMask(r, cam) {
+  perf.pixelMask++;
   pixelMaskStamp++;
   if (room.occluderGroup) room.occluderGroup.traverse(_maskSyncRoom);
   for (let i = 0; i < renderedRoots.length; i++) {
@@ -1178,6 +1181,7 @@ function preparePixelTarget(r) {
 // framebuffer is bound/cleared), like those passes: no mid-frame framebuffer switch.
 function renderPixelWorld(r) {
   pixelBusy = true;
+  perf.pixel++;
   const xrEnabled = r.xr.enabled;
   const prevTarget = r.getRenderTarget();
   const xr = r.xr.isPresenting;
@@ -1750,6 +1754,7 @@ let xrTime = 0;
 let roomCaptureAsked = false;
 
 function loop(time, frame) {
+  renderer.info.autoReset = false; renderer.info.reset();   // totals span every nested render of the frame (perf.calls)
   const dt = Math.min(clock.getDelta(), 0.05);
   stateTime += dt;
 
@@ -1806,7 +1811,9 @@ function loop(time, frame) {
   hud.update(dt);
   if (window.__dbgTick) window.__dbgTick(dt);
   updatePixelMode();
+  perf.frames++; perf.main++;
   renderer.render(scene, camera);
+  perf.calls = renderer.info.render.calls; perf.tris = renderer.info.render.triangles;
 }
 renderer.setAnimationLoop(loop);
 
@@ -1917,7 +1924,7 @@ addEventListener('resize', () => {
 });
 
 // Console handle for debugging (e.g. __game.room.nav, __game.monster.root.position).
-window.__game = { room, monster, dolly, camera };
+window.__game = { room, monster, dolly, camera, renderer, perf };
 // ───────────────────────────── flashlight mode ─────────────────────────────
 function createFlashlight() {
   // Flashlight model group
@@ -2867,11 +2874,14 @@ function renderFlashlightShadow(r) {
   r.autoClear = false;
   r.setRenderTarget(shadowRT);
   r.clear(false, true, false);
-  r.render(casterScene, lightCam);
+  r.render(casterScene, lightCam); perf.flashDepth++;
   // shadow70: second depth-only pass, same light camera, beam casters (furniture THRU-hidden, shadow72), for beamLit().
-  r.setRenderTarget(beamRT);
-  r.clear(false, true, false);
-  r.render(beamCasterScene, lightCam);
+  // Only the beam glow reads beamRT: skip the pass while it is hidden (BEAM OFF / diameter 0). It re-runs the very frame the glow shows again.
+  if (beamGlow && beamGlow.visible) {
+    r.setRenderTarget(beamRT);
+    r.clear(false, true, false);
+    r.render(beamCasterScene, lightCam); perf.beamDepth++;
+  }
   r.setRenderTarget(prevTarget);
   r.autoClear = autoClear;
   r.xr.enabled = xrEnabled;
@@ -2914,11 +2924,11 @@ function renderFlashlightShadow(r) {
     spotGroup.visible = true;
     r.setRenderTarget(visRT);
     r.clear(true, true, false);
-    r.render(spotGroup, camL);
+    r.render(spotGroup, camL); perf.flashVis++;
     if (camR && visRT2) {
       r.setRenderTarget(visRT2);
       r.clear(true, true, false);
-      r.render(spotGroup, camR);
+      r.render(spotGroup, camR); perf.flashVis++;
     }
     spotGroup.visible = false;
     for (let i = 0; i < _thruHidden.length; i++) _thruHidden[i].visible = true;
@@ -2935,25 +2945,25 @@ function renderFlashlightShadow(r) {
       blurMat.uniforms.uDir.value.set(stepUv, 0);
       blurMat.uniforms.tex.value = visRT.texture;
       r.setRenderTarget(blurTmpRT);
-      r.render(blurScene, blurCam);
+      r.render(blurScene, blurCam); perf.blur++;
       blurMat.uniforms.uFinal.value = 1;
       blurMat.uniforms.uOrig.value = visRT.texture;
       blurMat.uniforms.uDir.value.set(0, stepUv);
       blurMat.uniforms.tex.value = blurTmpRT.texture;
       r.setRenderTarget(visBlurRT);
-      r.render(blurScene, blurCam);
+      r.render(blurScene, blurCam); perf.blur++;
       if (camR && visRT2) {
         blurMat.uniforms.uFinal.value = 0;
         blurMat.uniforms.uDir.value.set(stepUv, 0);
         blurMat.uniforms.tex.value = visRT2.texture;
         r.setRenderTarget(blurTmpRT);
-        r.render(blurScene, blurCam);
+        r.render(blurScene, blurCam); perf.blur++;
         blurMat.uniforms.uFinal.value = 1;
         blurMat.uniforms.uOrig.value = visRT2.texture;
         blurMat.uniforms.uDir.value.set(0, stepUv);
         blurMat.uniforms.tex.value = blurTmpRT.texture;
         r.setRenderTarget(visBlurRT2);
-        r.render(blurScene, blurCam);
+        r.render(blurScene, blurCam); perf.blur++;
       }
     }
     r.setRenderTarget(prevTarget);

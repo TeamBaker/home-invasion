@@ -1,4 +1,4 @@
-// LIGHTING settings tab (shadow99): real functions copied out of main.js, run against stub state.
+// LIGHTING settings tab (shadow100): real functions copied out of main.js, run against stub state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
