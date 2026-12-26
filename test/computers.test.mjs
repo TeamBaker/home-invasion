@@ -107,6 +107,8 @@ function makePanel(storage) {
     let settingsCursor = 0, settingsTab = 'main', computerEntry = null, computerStatus = '';
     let settingsStickWasZero = true, settingsDownHeld = 0, settingsDownAcc = 0, settingsSideDir = 0, settingsSideHeld = 0, settingsSideAcc = 0;
     const { clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage, computerScreens, spawnComputerScreen, updateSettingsPanel } = d;
+    const SETTINGS_TABS = ['main', 'computers', 'lighting'];
+    function stepMonLight() {}
     ${keyActs}
     ${src}
     return {

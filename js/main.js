@@ -418,6 +418,20 @@ const MON_GLB = `assets/monster_man.glb?v=${BUILD}`;   // build-tagged so the Qu
 const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
 const MON_MIN_SPEED = 0.05;                        // m/s below which the walk pauses (hold pose, no marching in place)
 const MON_SCRAMBLE = 1.8;                          // frantic close-range grab: clip played this much faster
+// LIGHTING settings tab (shadow99): stored side/top intensity + color override the MON_*_LIGHT defaults at runtime.
+const MON_LIGHT_COLORS = [['WHITE', 0xffffff], ['WARM', 0xffc890], ['COOL', 0xb4d2ff], ['RED', 0xff3030], ['GREEN', 0x30ff50], ['BLUE', 0x3050ff]];   // index 0 = the rig's color today (white)
+const MON_LIGHT_MAX = 4.0;                         // brightness range 0.0..4.0, step 0.1
+function loadMonLight(storage) {
+  const num = (k, def) => { const v = parseFloat(storage.getItem(k)); return Number.isFinite(v) && v >= 0 && v <= MON_LIGHT_MAX ? Math.round(v * 10) / 10 : def; };
+  const ci = MON_LIGHT_COLORS.findIndex(c => c[0] === storage.getItem('mrh-light-color'));
+  return { side: num('mrh-light-side', MON_SIDE_LIGHT), top: num('mrh-light-top', MON_TOP_LIGHT), color: ci < 0 ? 0 : ci };
+}
+let monLight = loadMonLight(localStorage);
+function applyMonsterLight(rig) {                  // rig = [top, side, side]; one color for the whole rig
+  rig[0].intensity = monLight.top;
+  rig[1].intensity = rig[2].intensity = monLight.side;
+  for (let i = 0; i < rig.length; i++) rig[i].color.setHex(MON_LIGHT_COLORS[monLight.color][1]);
+}
 const _ssV = new THREE.Vector3(), _ssV2 = new THREE.Vector3();   // per-frame shadow sync scratch (no allocations in the frame loop)
 
 // Rigged realistic man (GLB, Mixamo skeleton, one in-place limp-walk loop). Facing +Z, feet at y=0, ~1.9 m native.
@@ -433,6 +447,7 @@ class Monster {
       this.root.add(l, l.target);
       return l;
     });
+    applyMonsterLight(this.rig);   // stored LIGHTING settings override the defaults above
 
     // Scare-anchor alignment point; re-parented onto the head bone once the model has loaded.
     this.face = new THREE.Object3D();
@@ -1239,7 +1254,7 @@ let saveScanTimer = 0;
 // COMPUTERS tab (shadow90). settingsCursor === -1 is the tab row above row 0 (MAIN | COMPUTERS); the
 // MAIN rows' own logic never produces -1 (it clamps at 0) and never sees it (settingsComputerInput
 // consumes all input while the cursor is on the tab row, on the COMPUTERS tab or in code entry).
-let settingsTab = 'main';              // 'main' | 'computers'
+let settingsTab = 'main';              // 'main' | 'computers' | 'lighting'
 let computerEntry = null;              // code entry view: { slots: [6 chars], slot, error } or null
 let computerStatus = '';               // COMPUTERS tab status line (text only, not a row)
 const computerScreens = new Map();     // session-only connections: code -> 3D screen panel mesh
@@ -2995,6 +3010,7 @@ function updateSettingsPanel() {
   const ctx = settingsCtx;
   const W = 512, H = SETTINGS_H;
   drawSettingsTabBar();
+  if (settingsTab === 'lighting') { drawLightingTab(ctx, W, H); return; }
   if (settingsTab !== 'main') { drawComputersTab(ctx, W, H); return; }
 
   ctx.clearRect(0, 0, W, H);
@@ -3114,8 +3130,17 @@ function settingsComputerInput(act) {
   }
   if (settingsCursor < 0) {                        // tab row
     if (act === 'cancel') return false;            // Escape still closes the panel
-    if (act === 'left' || act === 'right') settingsTab = settingsTab === 'main' ? 'computers' : 'main';
+    if (act === 'left' || act === 'right') settingsTab = SETTINGS_TABS[(SETTINGS_TABS.indexOf(settingsTab) + (act === 'right' ? 1 : 2)) % SETTINGS_TABS.length];
     else if (act === 'down') settingsCursor = 0;   // row 0 of the current tab
+    updateSettingsPanel();
+    return true;
+  }
+  if (settingsTab === 'lighting') {                // rows: 0 SIDE, 1 ABOVE, 2 COLOR
+    if (act === 'cancel') return false;
+    if (act === 'up') settingsCursor = settingsCursor === 0 ? -1 : settingsCursor - 1;
+    else if (act === 'down') settingsCursor = Math.min(2, settingsCursor + 1);
+    else if (act === 'left' || act === 'right') stepMonLight(settingsCursor, act === 'right' ? 1 : -1);
+    else if (act === 'select' && settingsCursor === 2) stepMonLight(2, 1);
     updateSettingsPanel();
     return true;
   }
@@ -3151,13 +3176,60 @@ function settingsComputerStick(sx, sy) {
   const rest = Math.abs(sy) < 0.15 && Math.abs(sx) < 0.15;
   const edge = moved && settingsStickWasZero;
   const act = Math.abs(sy) > Math.abs(sx) ? (sy < 0 ? 'up' : 'down') : (sx > 0 ? 'right' : 'left');
-  const owns = computerEntry || settingsCursor < 0 || settingsTab === 'computers';
+  const owns = computerEntry || settingsCursor < 0 || settingsTab === 'computers' || settingsTab === 'lighting';
   if (!owns && !(edge && act === 'up' && settingsCursor === 0)) return false;
   if (edge) { settingsComputerInput(act); settingsStickWasZero = false; }
   else if (rest) settingsStickWasZero = true;
   settingsDownHeld = settingsDownAcc = 0;          // MAIN hold-repeat timers restart from rest
   settingsSideDir = 0; settingsSideHeld = settingsSideAcc = 0;
   return true;
+}
+
+const SETTINGS_TABS = ['main', 'computers', 'lighting'];
+// LIGHTING rows: 0 side, 1 above (steppers, clamped), 2 color (cycles, wraps). Saves, then applies live to the rig.
+function stepMonLight(row, dir) {
+  if (row === 2) {
+    monLight.color = (monLight.color + dir + MON_LIGHT_COLORS.length) % MON_LIGHT_COLORS.length;
+    localStorage.setItem('mrh-light-color', MON_LIGHT_COLORS[monLight.color][0]);
+  } else {
+    const k = row === 0 ? 'side' : 'top';
+    monLight[k] = Math.max(0, Math.min(MON_LIGHT_MAX, Math.round((monLight[k] + dir * 0.1) * 10) / 10));
+    localStorage.setItem(row === 0 ? 'mrh-light-side' : 'mrh-light-top', String(monLight[k]));
+  }
+  applyMonsterLight(monster.rig);
+}
+
+function drawLightingTab(ctx, W, H) {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(8, 8, W - 16, H - 16, 14);
+  ctx.fill();
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const rows = ['SIDE BRIGHTNESS: ' + monLight.side.toFixed(1), 'ABOVE BRIGHTNESS: ' + monLight.top.toFixed(1), 'LIGHT COLOR: ' + MON_LIGHT_COLORS[monLight.color][0]];
+  for (let i = 0; i < rows.length; i++) {
+    const y = 60 + i * 58;
+    if (settingsCursor === i) {
+      ctx.fillStyle = 'rgba(255, 255, 0, 0.25)';
+      ctx.strokeStyle = '#ff6';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(24, y - 26, W - 48, 52, 10);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = settingsCursor === i ? '#fff' : 'rgba(255, 255, 255, 0.85)';
+    ctx.font = '600 30px monospace';
+    ctx.fillText(rows[i], W / 2, y);
+  }
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';     // explainer: text only, never a row
+  ctx.font = '15px monospace';
+  ctx.fillText('LIGHT ON THE GUY', W / 2, 60 + 3 * 58 + 6);
+  settingsTex.needsUpdate = true;
 }
 
 function submitComputerCode() {
@@ -3229,21 +3301,21 @@ function drawSettingsTabBar() {
   if (!settingsTabCtx) return;
   const g = settingsTabCtx, W = 512;
   g.clearRect(0, 0, W, TAB_H);
-  const tabs = [['MAIN', 'main'], ['COMPUTERS', 'computers']];
+  const tabs = [['MAIN', 'main'], ['COMPUTERS', 'computers'], ['LIGHTING', 'lighting']];
   g.textAlign = 'center';
   g.textBaseline = 'middle';
-  for (let i = 0; i < 2; i++) {
-    const x = 8 + i * 252, active = settingsTab === tabs[i][1];
+  for (let i = 0; i < 3; i++) {
+    const x = 8 + i * 168, active = settingsTab === tabs[i][1];
     g.fillStyle = active ? 'rgba(255, 255, 255, 0.22)' : 'rgba(0, 0, 0, 0.85)';
     g.strokeStyle = active && settingsCursor < 0 ? '#ff6' : 'rgba(255, 255, 255, 0.25)';
     g.lineWidth = active && settingsCursor < 0 ? 4 : 2;
     g.beginPath();
-    g.roundRect(x, 6, 244, TAB_H - 12, 12);
+    g.roundRect(x, 6, 160, TAB_H - 12, 12);
     g.fill();
     g.stroke();
     g.fillStyle = active ? '#fff' : 'rgba(255, 255, 255, 0.55)';
-    g.font = '600 28px monospace';
-    g.fillText(tabs[i][0], x + 122, TAB_H / 2);
+    g.font = '600 20px monospace';
+    g.fillText(tabs[i][0], x + 80, TAB_H / 2);
   }
   settingsTabTex.needsUpdate = true;
 }

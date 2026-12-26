@@ -52,6 +52,8 @@ function makeHeadset(storage) {
     function toggleMonster() { log.push('main:monster'); }
     function toggleBeamDebug() { log.push('main:beamdbg'); }
     function adjustSettingValue(row, dir) { log.push('main:adjust' + row + ':' + dir); return true; }
+    const SETTINGS_TABS = ['main', 'computers', 'lighting'];
+    function stepMonLight() {}
     function spawnComputerScreen(c) { log.push('spawn:' + c.code + ':' + c.server); return {}; }
     ${consts}
     ${fns}
