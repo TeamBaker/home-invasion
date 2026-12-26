@@ -409,7 +409,8 @@ const MON_SHADOW_MAX_OPACITY = 0.55;               // darkest a planted foot's s
 const MON_SHADOW_SOFT = 0.5;                       // lifted foot's shadow grows by up to this fraction (softer/larger)
 const MON_SHADOW_LIFT = 0.004;                     // m above the floor (no z-fight); polygonOffset helps against the scan floor
 const MON_ROUGHNESS = 1.0;                         // fully matte: no specular sheen on skin/jacket
-const MON_SELF_SHADOW_K = 0.35;                    // sole decal radius = this x foot length (kept inside the shoe footprint so it cannot spill onto the floor)
+const MON_SELF_SHADOW_K = 0.45;                    // contact disc radius = this x foot length (diameter ~0.9 x foot length: covers the sole/contact area)
+const MON_SELF_SHADOW_HEIGHT = 0.3;                // disc sits at this fraction of the resting ankle height above the floor (low: shoe sole region + floor at contact read through it)
 const MON_SELF_SHADOW_MAX_OPACITY = 0.45;          // <= MON_SHADOW_MAX_OPACITY
 const MON_SELF_SHADOW_ORDER = 5;                   // renderOrder above the floor discs (ORDER_MONSTER - 10), still below the monster's own bits
 const MON_SHADOW_FALLOFF = 1.0;                    // fraction of the clip's max foot lift over which the shadow fades out (1 = fully gone at the highest lift)
@@ -417,6 +418,7 @@ const MON_GLB = `assets/monster_man.glb?v=${BUILD}`;   // build-tagged so the Qu
 const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
 const MON_MIN_SPEED = 0.05;                        // m/s below which the walk pauses (hold pose, no marching in place)
 const MON_SCRAMBLE = 1.8;                          // frantic close-range grab: clip played this much faster
+const _ssV = new THREE.Vector3(), _ssV2 = new THREE.Vector3();   // per-frame shadow sync scratch (no allocations in the frame loop)
 
 // Rigged realistic man (GLB, Mixamo skeleton, one in-place limp-walk loop). Facing +Z, feet at y=0, ~1.9 m native.
 class Monster {
@@ -447,9 +449,7 @@ class Monster {
     this.footLift = 0.1;     // m, max foot-bone rise over the clip
 
     this.mixer = null;
-    this.soleTime = [];
     this.selfShadows = [];
-    this.soleLocal = [];
     this.action = null;
     this.clipSpeed = 0;      // ground speed (m/s) the clip implies at timeScale 1
     this.plants = [];        // loop phases [0,1) where a foot lands
@@ -500,12 +500,10 @@ class Monster {
     const inv = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
     const ys = feet.map(() => new Array(n)), zs = feet.map(() => new Array(n));
     let yLo = Infinity, yHi = -Infinity;
-    this.soleTime = feet.map(() => 0);   // clip time of each foot's lowest sample (planted pose)
-    const low = feet.map(() => Infinity);
     for (let i = 0; i < n; i++) {
       this.mixer.setTime(dur * i / n);
       model.updateMatrixWorld(true);
-      feet.forEach((f, k) => { f.getWorldPosition(v).applyMatrix4(inv); ys[k][i] = v.y; zs[k][i] = v.z; if (v.y < low[k]) { low[k] = v.y; this.soleTime[k] = dur * i / n; } yLo = Math.min(yLo, v.y); yHi = Math.max(yHi, v.y); });
+      feet.forEach((f, k) => { f.getWorldPosition(v).applyMatrix4(inv); ys[k][i] = v.y; zs[k][i] = v.z; yLo = Math.min(yLo, v.y); yHi = Math.max(yHi, v.y); });
     }
     if (feet.length) { this.footRest = yLo * MON_SCALE; this.footLift = Math.max((yHi - yLo) * MON_SCALE, 0.02); }
     this.plants = feet.flatMap((_, k) => plantPhases(ys[k])).sort((a, b) => a - b);
@@ -521,7 +519,7 @@ class Monster {
   _makeShadows(bones) {
     const pairs = [['mixamorigLeftFoot', 'mixamorigLeftToeBase'], ['mixamorigRightFoot', 'mixamorigRightToeBase']];
     this.feetBones = pairs.map(([f, t]) => [bones[f], bones[t] || null]).filter(([f]) => f);
-    this.selfShadows = []; this.soleLocal = [];
+    this.selfShadows = [];
     if (!this.feetBones.length) return;
     const a = new THREE.Vector3(), b = new THREE.Vector3();
     this.root.updateMatrixWorld(true);
@@ -543,44 +541,33 @@ class Monster {
       scene.add(m);   // deliberately NOT registerRendered / not in the occluder group: no beam glow, no pixel FX
       this.shadows.push(m);
     }
-    // Self contact decals: one quad per foot on the sole plane, synced to the bone every frame (never lags).
-    const sm = new THREE.Vector3(), q = new THREE.Quaternion(), d = new THREE.Vector3();
+    // Self contact discs: one horizontal quad per foot, low near the sole (depth-tested, no depth write) so the shoe's lower
+    // region and the floor at contact are darkened through it. Synced to the foot bone every frame (never lags).
     for (let i = 0; i < this.feetBones.length; i++) {
-      const [f, t] = this.feetBones[i];
-      // sole normal in bone space = the bone axis most aligned with world-down at the lowest clip sample
-      this.mixer.setTime(this.soleTime[i] || 0);
-      f.updateWorldMatrix(true, false);
-      f.getWorldQuaternion(q);
-      d.set(0, -1, 0).applyQuaternion(q.invert());
-      const ax = ['x', 'y', 'z'].reduce((p, k) => (Math.abs(d[k]) > Math.abs(d[p]) ? k : p), 'x');
-      const down = new THREE.Vector3(); down[ax] = Math.sign(d[ax]) || -1;
-      const toe = t ? t.position.clone() : new THREE.Vector3(0, 1, 0);   // toe offset in the foot's local frame
-      const mat = new THREE.MeshBasicMaterial({ map: tex, color: 0x000000, transparent: true, depthTest: true, depthWrite: false, side: THREE.DoubleSide, fog: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
-      const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+      const mat = new THREE.MeshBasicMaterial({ map: tex, color: 0x000000, transparent: true, depthTest: true, depthWrite: false, fog: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+      const m = new THREE.Mesh(geo, mat);
       m.frustumCulled = false; m.visible = false;
       m.renderOrder = ORDER_MONSTER - 10 + MON_SELF_SHADOW_ORDER;
       scene.add(m);   // NOT registerRendered / not in the occluder group: no beam glow, no pixel FX
       this.selfShadows.push(m);
-      this.soleLocal.push({ down, toe, qLocal: new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), down) });
     }
-    this.mixer.setTime(0);
   }
 
-  // Per frame: sole decals follow the foot bone's world transform; same lift curve as the floor discs.
+  // Per frame: contact discs follow the foot bone in x/z, sit at a low fixed height; same lift curve as the floor discs.
   syncSelfShadows() {
     const show = this.ready && this.root.visible;
-    const p = new THREE.Vector3(), q = new THREE.Quaternion(), v = new THREE.Vector3();
+    const p = _ssV, b = _ssV2;
     for (let i = 0; i < this.selfShadows.length; i++) {
       const m = this.selfShadows[i];
       m.visible = show;
       if (!show) continue;
-      const [f] = this.feetBones[i], s = this.soleLocal[i];
-      f.getWorldPosition(p); f.getWorldQuaternion(q);
-      const h = Math.max(p.y - this.root.position.y - this.footRest, 0);
+      const [f, t] = this.feetBones[i];
+      f.getWorldPosition(p);
+      const floor = this.root.position.y;
+      const h = Math.max(p.y - floor - this.footRest, 0);
+      if (t) { t.getWorldPosition(b); p.x = (p.x + b.x) * 0.5; p.z = (p.z + b.z) * 0.5; }   // midway ankle->toe
       const { opacity, size } = contactShadow(h, this.footLift * MON_SHADOW_FALLOFF, MON_SHADOW_SOFT);
-      m.position.copy(s.toe).multiplyScalar(0.5).applyMatrix4(f.matrixWorld);   // midway ankle->toe (ball/sole area)
-      m.position.addScaledVector(v.copy(s.down).transformDirection(f.matrixWorld), this.footRest);   // ankle height down to the sole plane
-      m.quaternion.copy(q).multiply(s.qLocal);
+      m.position.set(p.x, floor + Math.max(this.footRest, 0) * MON_SELF_SHADOW_HEIGHT, p.z);
       m.scale.setScalar(this.footLen * MON_SELF_SHADOW_K * 2 * size);
       m.material.opacity = MON_SELF_SHADOW_MAX_OPACITY * opacity;
     }
@@ -589,7 +576,7 @@ class Monster {
   // Per frame: pin each disc under its foot (world space, floor = root y), fade/grow with foot height.
   syncShadows() {
     const show = this.ready && this.root.visible;
-    const a = new THREE.Vector3(), b = new THREE.Vector3();
+    const a = _ssV, b = _ssV2;
     for (let i = 0; i < this.shadows.length; i++) {
       const m = this.shadows[i];
       m.visible = show;
