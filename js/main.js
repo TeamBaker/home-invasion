@@ -401,13 +401,17 @@ class HorrorAudio {
 const audio = new HorrorAudio(listener);
 
 // ───────────────────────────── monster ─────────────────────────────
-const MON_LIGHT_K = 1.8;                           // light scale on the owner ratio top:side = 1.6 (0.8:0.5); was 3 (too bright), 1.8 = mid-tones ~38-48/255, trousers ~21/255
-const MON_TOP_LIGHT = 0.8 * MON_LIGHT_K, MON_SIDE_LIGHT = 0.5 * MON_LIGHT_K;   // 1.44 / 0.9
-const MON_SCALE = 0.9;                             // uniform scale on monster.root: ~1.9 m native -> ~1.71 m (child lights/voice/face scale with it; intensities don't)
+const MON_LIGHT_K = 1.6;                           // light scale on the owner ratio top:side = 1.6 (0.8:0.5); was 3, then 1.8 (mid ~38-48/255, trousers ~21); 1.6 = mid ~34-43, trousers ~18 (floors: >=25 / >=15)
+const MON_TOP_LIGHT = 0.8 * MON_LIGHT_K, MON_SIDE_LIGHT = 0.5 * MON_LIGHT_K;   // 1.28 / 0.8
+const MON_SCALE = 0.95;                            // uniform scale on monster.root: ~1.9 m native -> ~1.8 m (child lights/voice/face scale with it; intensities don't)
 const MON_SHADOW_FOOT_K = 1.6;                     // contact-shadow radius = this x foot length (ankle->toe, measured at load)
 const MON_SHADOW_MAX_OPACITY = 0.55;               // darkest a planted foot's shadow gets
 const MON_SHADOW_SOFT = 0.5;                       // lifted foot's shadow grows by up to this fraction (softer/larger)
 const MON_SHADOW_LIFT = 0.004;                     // m above the floor (no z-fight); polygonOffset helps against the scan floor
+const MON_ROUGHNESS = 1.0;                         // fully matte: no specular sheen on skin/jacket
+const MON_SELF_SHADOW_K = 0.35;                    // sole decal radius = this x foot length (kept inside the shoe footprint so it cannot spill onto the floor)
+const MON_SELF_SHADOW_MAX_OPACITY = 0.45;          // <= MON_SHADOW_MAX_OPACITY
+const MON_SELF_SHADOW_ORDER = 5;                   // renderOrder above the floor discs (ORDER_MONSTER - 10), still below the monster's own bits
 const MON_SHADOW_FALLOFF = 1.0;                    // fraction of the clip's max foot lift over which the shadow fades out (1 = fully gone at the highest lift)
 const MON_GLB = `assets/monster_man.glb?v=${BUILD}`;   // build-tagged so the Quest browser cache can't hold a stale asset
 const MON_CLIP_SAMPLES = 64;                       // clip probe resolution (foot plants + implied ground speed)
@@ -443,6 +447,9 @@ class Monster {
     this.footLift = 0.1;     // m, max foot-bone rise over the clip
 
     this.mixer = null;
+    this.soleTime = [];
+    this.selfShadows = [];
+    this.soleLocal = [];
     this.action = null;
     this.clipSpeed = 0;      // ground speed (m/s) the clip implies at timeScale 1
     this.plants = [];        // loop phases [0,1) where a foot lands
@@ -459,7 +466,15 @@ class Monster {
       const bones = {};
       model.traverse((o) => {
         if (o.isBone) bones[o.name.replace('mixamorig:', 'mixamorig')] = o;   // GLTFLoader strips ':' from node names
-        if (o.isMesh) o.frustumCulled = false;   // animated: the bind-pose bounds would cull him
+        if (o.isMesh) {
+          o.frustumCulled = false;   // animated: the bind-pose bounds would cull him
+          for (const m of [].concat(o.material)) {
+            m.roughness = MON_ROUGHNESS; m.metalness = 0;
+            if ('envMapIntensity' in m) m.envMapIntensity = 0;
+            if (m.specularIntensity !== undefined) m.specularIntensity = 0;
+            m.needsUpdate = true;
+          }
+        }
       });
       this.root.add(model);
       setRenderOrder(this.root, ORDER_MONSTER);
@@ -485,10 +500,12 @@ class Monster {
     const inv = new THREE.Matrix4().copy(this.root.matrixWorld).invert();
     const ys = feet.map(() => new Array(n)), zs = feet.map(() => new Array(n));
     let yLo = Infinity, yHi = -Infinity;
+    this.soleTime = feet.map(() => 0);   // clip time of each foot's lowest sample (planted pose)
+    const low = feet.map(() => Infinity);
     for (let i = 0; i < n; i++) {
       this.mixer.setTime(dur * i / n);
       model.updateMatrixWorld(true);
-      feet.forEach((f, k) => { f.getWorldPosition(v).applyMatrix4(inv); ys[k][i] = v.y; zs[k][i] = v.z; yLo = Math.min(yLo, v.y); yHi = Math.max(yHi, v.y); });
+      feet.forEach((f, k) => { f.getWorldPosition(v).applyMatrix4(inv); ys[k][i] = v.y; zs[k][i] = v.z; if (v.y < low[k]) { low[k] = v.y; this.soleTime[k] = dur * i / n; } yLo = Math.min(yLo, v.y); yHi = Math.max(yHi, v.y); });
     }
     if (feet.length) { this.footRest = yLo * MON_SCALE; this.footLift = Math.max((yHi - yLo) * MON_SCALE, 0.02); }
     this.plants = feet.flatMap((_, k) => plantPhases(ys[k])).sort((a, b) => a - b);
@@ -504,6 +521,7 @@ class Monster {
   _makeShadows(bones) {
     const pairs = [['mixamorigLeftFoot', 'mixamorigLeftToeBase'], ['mixamorigRightFoot', 'mixamorigRightToeBase']];
     this.feetBones = pairs.map(([f, t]) => [bones[f], bones[t] || null]).filter(([f]) => f);
+    this.selfShadows = []; this.soleLocal = [];
     if (!this.feetBones.length) return;
     const a = new THREE.Vector3(), b = new THREE.Vector3();
     this.root.updateMatrixWorld(true);
@@ -524,6 +542,47 @@ class Monster {
       m.renderOrder = ORDER_MONSTER - 10;   // transparent pass: after the opaque floor/occluder depth, before the monster's transparent bits
       scene.add(m);   // deliberately NOT registerRendered / not in the occluder group: no beam glow, no pixel FX
       this.shadows.push(m);
+    }
+    // Self contact decals: one quad per foot on the sole plane, synced to the bone every frame (never lags).
+    const sm = new THREE.Vector3(), q = new THREE.Quaternion(), d = new THREE.Vector3();
+    for (let i = 0; i < this.feetBones.length; i++) {
+      const [f, t] = this.feetBones[i];
+      // sole normal in bone space = the bone axis most aligned with world-down at the lowest clip sample
+      this.mixer.setTime(this.soleTime[i] || 0);
+      f.updateWorldMatrix(true, false);
+      f.getWorldQuaternion(q);
+      d.set(0, -1, 0).applyQuaternion(q.invert());
+      const ax = ['x', 'y', 'z'].reduce((p, k) => (Math.abs(d[k]) > Math.abs(d[p]) ? k : p), 'x');
+      const down = new THREE.Vector3(); down[ax] = Math.sign(d[ax]) || -1;
+      const toe = t ? t.position.clone() : new THREE.Vector3(0, 1, 0);   // toe offset in the foot's local frame
+      const mat = new THREE.MeshBasicMaterial({ map: tex, color: 0x000000, transparent: true, depthTest: true, depthWrite: false, side: THREE.DoubleSide, fog: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+      m.frustumCulled = false; m.visible = false;
+      m.renderOrder = ORDER_MONSTER - 10 + MON_SELF_SHADOW_ORDER;
+      scene.add(m);   // NOT registerRendered / not in the occluder group: no beam glow, no pixel FX
+      this.selfShadows.push(m);
+      this.soleLocal.push({ down, toe, qLocal: new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), down) });
+    }
+    this.mixer.setTime(0);
+  }
+
+  // Per frame: sole decals follow the foot bone's world transform; same lift curve as the floor discs.
+  syncSelfShadows() {
+    const show = this.ready && this.root.visible;
+    const p = new THREE.Vector3(), q = new THREE.Quaternion(), v = new THREE.Vector3();
+    for (let i = 0; i < this.selfShadows.length; i++) {
+      const m = this.selfShadows[i];
+      m.visible = show;
+      if (!show) continue;
+      const [f] = this.feetBones[i], s = this.soleLocal[i];
+      f.getWorldPosition(p); f.getWorldQuaternion(q);
+      const h = Math.max(p.y - this.root.position.y - this.footRest, 0);
+      const { opacity, size } = contactShadow(h, this.footLift * MON_SHADOW_FALLOFF, MON_SHADOW_SOFT);
+      m.position.copy(s.toe).multiplyScalar(0.5).applyMatrix4(f.matrixWorld);   // midway ankle->toe (ball/sole area)
+      m.position.addScaledVector(v.copy(s.down).transformDirection(f.matrixWorld), this.footRest);   // ankle height down to the sole plane
+      m.quaternion.copy(q).multiply(s.qLocal);
+      m.scale.setScalar(this.footLen * MON_SELF_SHADOW_K * 2 * size);
+      m.material.opacity = MON_SELF_SHADOW_MAX_OPACITY * opacity;
     }
   }
 
@@ -1740,6 +1799,7 @@ function loop(time, frame) {
   pendingTrigger = false;
 
   monster.syncShadows();
+  monster.syncSelfShadows();
   hud.update(dt);
   if (window.__dbgTick) window.__dbgTick(dt);
   updatePixelMode();
