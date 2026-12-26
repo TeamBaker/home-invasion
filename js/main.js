@@ -18,7 +18,7 @@ import { FLASH, shadowFov, receiverShaders, scaledCone, coneOnChange } from '#fl
 import { serializeScan } from '#scandump';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { plantPhases, stanceSpeed, speedToTimeScale, crossedPlant, contactShadow } from '#gait';
-import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET, loadComputers } from '#util';
+import { laptopComputer, connectComputer, cycleCodeChar, LAPTOP_CODE_ALPHABET, loadComputers, mirrorComputer, pushComputers, remoteFindComputer } from '#util';
 
 // Build tag of the code that is actually running (index.html loads main.js?v=<tag>).
 const BUILD = new URL(import.meta.url).searchParams.get('v') || 'unversioned';
@@ -1896,11 +1896,14 @@ startBtn.addEventListener('click', async () => {
 // an existing code is reused with its server number). No network yet: VR can connect to it by code.
 document.getElementById('laptop').addEventListener('click', () => {
   const comp = laptopComputer(localStorage);
+  pushComputers(fetch, [comp]);                    // fire-and-forget: the code shows now, never waits on the network
   document.getElementById('laptop-code').textContent = comp.code;
   document.getElementById('laptop-server').textContent = 'SERVER ' + comp.server;
   overlay.classList.add('laptop');
 });
 document.getElementById('laptop-back').addEventListener('click', () => overlay.classList.remove('laptop'));
+
+pushComputers(fetch, loadComputers(localStorage));   // boot migration: share existing local entries
 
 function onSessionEnded() {
   state = 'menu';
@@ -3243,12 +3246,29 @@ function drawLightingTab(ctx, W, H) {
 }
 
 function submitComputerCode() {
+  if (computerEntry.pending) return;               // lookup in flight: ignore extra submits
   const code = computerEntry.slots.join('');
+  const finish = (res) => {
+    if (!res.already) computerScreens.set(code, spawnComputerScreen(res.computer));
+    computerStatus = (res.already ? 'ALREADY CONNECTED ' : 'CONNECTED ') + code + ' - SERVER ' + res.computer.server;
+    computerEntry = null;
+  };
   const res = connectComputer(computerScreens, localStorage, code);
-  if (!res.ok) { computerEntry.error = 'NO COMPUTER WITH THAT CODE (ENTERED ' + code + ')'; return; }
-  if (!res.already) computerScreens.set(code, spawnComputerScreen(res.computer));
-  computerStatus = (res.already ? 'ALREADY CONNECTED ' : 'CONNECTED ') + code + ' - SERVER ' + res.computer.server;
-  computerEntry = null;
+  if (res.ok) { finish(res); return; }
+  const entry = computerEntry;
+  entry.pending = true;
+  entry.error = 'LOOKING UP ' + code + '...';
+  remoteFindComputer(fetch, code).then((r) => {
+    entry.pending = false;
+    if (computerEntry !== entry) return;           // cancelled meanwhile
+    if (r.error) entry.error = 'SERVER UNREACHABLE';
+    else if (!r.found) entry.error = 'NO COMPUTER WITH THAT CODE (ENTERED ' + code + ')';
+    else {
+      mirrorComputer(localStorage, { code, server: r.server });
+      finish(connectComputer(computerScreens, localStorage, code));
+    }
+    updateSettingsPanel();
+  });
 }
 
 // The connected computer's screen: its own world-fixed canvas quad (not part of the settings panel),

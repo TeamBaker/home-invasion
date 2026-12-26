@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, loadComputers, laptopComputer,
+  clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, loadComputers, laptopComputer, mirrorComputer, remoteFindComputer,
 } from '../js/util.js';
 
 const main = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8');
@@ -31,7 +31,7 @@ function makeHeadset(storage) {
     /const SCROLL_HOLD_DELAY_S = [\d.]+;/, /const VALUE_RATE_START = [^;]+;/, /const COMPUTER_KEY_ACTS = \{[^}]*\};/,
   ].map(constLine).join('\n');
   const f = new Function('d', `
-    const { clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage, computerScreens, log } = d;
+    const { clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage, computerScreens, log, mirrorComputer, remoteFindComputer, fetch } = d;
     let session = null;
     const renderer = { xr: { getSession: () => session } };
     const keys = new Set();
@@ -72,7 +72,8 @@ function makeHeadset(storage) {
     };`);
   const log = [];
   const computerScreens = new Map();
-  const h = f({ clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage: storage, computerScreens, log });
+  const h = f({ clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage: storage, computerScreens, log, mirrorComputer, remoteFindComputer,
+    fetch: async () => ({ ok: true, json: async () => ({ found: false }) }) });
   return { ...h, log, computerScreens };
 }
 
@@ -163,9 +164,10 @@ test('quest sim: every digit 0-9 in every slot position lands exactly (no multi-
   }
 });
 
-test('quest sim: wrong code keeps the entered slots and shows the entered code; X cancels cleanly', () => {
+test('quest sim: wrong code keeps the entered slots and shows the entered code; X cancels cleanly', async () => {
   const st = memStorage({ 'mrh-computers': JSON.stringify([{ code: '516149', server: 4242 }]) });
   const hs = run('516148', st, { left: true });
+  await new Promise((r) => setTimeout(r, 0));      // server lookup (stub: not found) settles
   const e = hs.st().computerEntry;
   assert.ok(e, 'entry stays open after a failed submit');
   assert.equal(e.slots.join(''), '516148', 'slots kept as entered');

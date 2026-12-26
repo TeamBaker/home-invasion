@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   COMPUTERS_KEY, loadComputers, findComputer, registerComputer, cycleCodeChar, connectComputer,
-  LAPTOP_CODE_ALPHABET, makeLaptopCode, laptopComputer, clamp,
+  LAPTOP_CODE_ALPHABET, makeLaptopCode, laptopComputer, clamp, mirrorComputer, pushComputers, remoteFindComputer,
 } from '../js/util.js';
 
 const main = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8');
@@ -99,14 +99,14 @@ function extractFn(name) {
   assert.ok(m, name);
   return m[0];
 }
-function makePanel(storage) {
+function makePanel(storage, fetchStub = async () => ({ ok: true, json: async () => ({ found: false }) })) {
   const spawned = [];
   const src = ['settingsComputerInput', 'settingsComputerKey', 'settingsComputerStick', 'submitComputerCode'].map(extractFn).join('\n');
   const keyActs = main.match(/const COMPUTER_KEY_ACTS = \{[^}]*\};/)[0];
   const f = new Function('d', `
     let settingsCursor = 0, settingsTab = 'main', computerEntry = null, computerStatus = '';
     let settingsStickWasZero = true, settingsDownHeld = 0, settingsDownAcc = 0, settingsSideDir = 0, settingsSideHeld = 0, settingsSideAcc = 0;
-    const { clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage, computerScreens, spawnComputerScreen, updateSettingsPanel } = d;
+    const { clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage, computerScreens, spawnComputerScreen, updateSettingsPanel, mirrorComputer, remoteFindComputer, fetch } = d;
     const SETTINGS_TABS = ['main', 'computers', 'lighting'];
     function stepMonLight() {}
     ${keyActs}
@@ -118,7 +118,7 @@ function makePanel(storage) {
     };`);
   const computerScreens = new Map();
   const p = f({
-    clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage: storage, computerScreens,
+    clamp, cycleCodeChar, LAPTOP_CODE_ALPHABET, connectComputer, localStorage: storage, computerScreens, mirrorComputer, remoteFindComputer, fetch: fetchStub,
     spawnComputerScreen: (c) => { spawned.push(c); return { code: c.code }; }, updateSettingsPanel: () => {},
   });
   return { p, spawned, computerScreens };
@@ -164,7 +164,7 @@ test('COMPUTERS tab: exactly one button row; down cannot leave it; status line i
   assert.equal((draw.match(/fillText\('ADD COMPUTER'/g) || []).length, 1);
 });
 
-test('code entry: cycle/move slots, unknown code errors and spawns nothing, known code connects once, X cancels', () => {
+test('code entry: cycle/move slots, unknown code errors and spawns nothing, known code connects once, X cancels', async () => {
   const st = memStorage();
   const comp = registerComputer(st, '120005');
   const { p, spawned, computerScreens } = makePanel(st);
@@ -180,6 +180,7 @@ test('code entry: cycle/move slots, unknown code errors and spawns nothing, know
   p.input('select');
   p.input('up');                                   // slot 0: 0 -> 1
   p.input('select');
+  await new Promise((r) => setTimeout(r, 0));      // server lookup (stub: not found) settles
   assert.equal(p.st().computerEntry.error, 'NO COMPUTER WITH THAT CODE (ENTERED 100000)');
   assert.equal(spawned.length, 0);
   assert.equal(computerScreens.size, 0);
@@ -249,4 +250,85 @@ test('new source is ASCII-only', () => {
   for (const [n, s] of [['COMPUTERS block', blk], ['util registry', util.slice(util.indexOf('// Computer registry'))]]) {
     assert.ok(/^[\x00-\x7f]*$/.test(s), n);
   }
+});
+
+// -- server-backed registry (shadow101): stubbed fetch, no real network --
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const typeCode = (p, code) => { p.input('select'); for (const ch of code) p.key({ code: 'Digit' + ch, key: ch }); p.key({ code: 'Enter', key: 'Enter' }); };
+const toTab = (p) => { p.setCursor(-1); p.input('right'); p.input('down'); };
+const jsonRes = (o, ok = true) => ({ ok, json: async () => o });
+
+test('server registry: local hit connects without touching the network', () => {
+  const st = memStorage();
+  registerComputer(st, '246801');
+  let calls = 0;
+  const { p, spawned } = makePanel(st, async () => { calls++; return jsonRes({ found: false }); });
+  toTab(p); typeCode(p, '246801');
+  assert.equal(calls, 0);
+  assert.equal(spawned.length, 1);
+  assert.match(p.st().computerStatus, /^CONNECTED 246801/);
+});
+
+test('server registry: local miss + server hit connects and mirrors into the local registry', async () => {
+  const st = memStorage();
+  const urls = [];
+  const { p, spawned } = makePanel(st, async (u) => { urls.push(u); return jsonRes({ found: true, server: 4321 }); });
+  toTab(p); typeCode(p, '135790');
+  assert.equal(p.st().computerEntry.pending, true);
+  typeCode(p, '135790');                           // extra submit while pending is ignored
+  await tick();
+  assert.deepEqual(urls, ['/computers?code=135790']);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].server, 4321);
+  assert.equal(p.st().computerEntry, null);
+  assert.deepEqual(findComputer(st, '135790'), { code: '135790', server: 4321 });
+  assert.match(p.st().computerStatus, /^CONNECTED 135790 - SERVER 4321$/);
+});
+
+test('server registry: server miss keeps the NO COMPUTER error; network/HTTP failure says SERVER UNREACHABLE', async () => {
+  let p = makePanel(memStorage(), async () => jsonRes({ found: false })).p;
+  toTab(p); typeCode(p, '111222'); await tick();
+  assert.equal(p.st().computerEntry.error, 'NO COMPUTER WITH THAT CODE (ENTERED 111222)');
+  p = makePanel(memStorage(), async () => { throw new TypeError('network'); }).p;
+  toTab(p); typeCode(p, '111222'); await tick();
+  assert.equal(p.st().computerEntry.error, 'SERVER UNREACHABLE');
+  assert.equal(p.st().computerEntry.pending, false, 'can retry');
+  p = makePanel(memStorage(), async () => jsonRes({}, false)).p;
+  toTab(p); typeCode(p, '111222'); await tick();
+  assert.equal(p.st().computerEntry.error, 'SERVER UNREACHABLE');
+});
+
+test('server registry: push payload shape, failures are silent, mirror never duplicates', async () => {
+  const sent = [];
+  pushComputers(async (u, o) => { sent.push([u, o]); throw new Error('down'); }, [{ code: '222333', server: 1234 }]);
+  pushComputers(() => { throw new Error('sync'); }, [{ code: '222333', server: 1234 }]);
+  await tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], '/computers');
+  assert.equal(sent[0][1].method, 'POST');
+  assert.deepEqual(JSON.parse(sent[0][1].body), { code: '222333', server: 1234 });
+  const st = memStorage();
+  mirrorComputer(st, { code: '222333', server: 1234 });
+  mirrorComputer(st, { code: '222333', server: 9999 });
+  assert.deepEqual(loadComputers(st), [{ code: '222333', server: 1234 }]);
+  assert.deepEqual(await remoteFindComputer(async () => jsonRes({ found: true, server: 'x' }), '222333'), { found: false });
+});
+
+test('server.py validates code format and caps the registry (real handler, temp dir)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const py = `
+import json, os, sys, tempfile, io
+sys.path.insert(0, '.')
+import server
+d = tempfile.mkdtemp()
+server.DATA_DIR = d; server.COMPUTERS_FILE = os.path.join(d, 'c.json')
+assert not server.CODE_RE.match('12345a') and not server.CODE_RE.match('1234567') and not server.CODE_RE.match('12345') and not server.CODE_RE.match('123456\\n')
+for i in range(70): server.register_computer('%06d' % i, 1000 + i)
+server.register_computer('000069', 5000)
+lst = server.load_computers()
+assert len(lst) == 64 and lst[0]['code'] == '000006' and lst[-1] == {'code': '000069', 'server': 5000}, lst[:2]
+assert sum(c['code'] == '000069' for c in lst) == 1
+print('ok')`;
+  const r = spawnSync('python3', ['-c', py], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), 'ok', r.stderr);
 });

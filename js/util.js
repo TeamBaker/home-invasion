@@ -126,6 +126,34 @@ export function registerComputer(storage, code, rand = Math.random) {
   storage.setItem(COMPUTERS_KEY, JSON.stringify(list));
   return comp;
 }
+// Mirror a server-known computer (code + its server number) into the local registry.
+export function mirrorComputer(storage, comp) {
+  const list = loadComputers(storage);
+  if (list.some((c) => c.code === comp.code)) return;
+  list.push({ code: comp.code, server: comp.server });
+  storage.setItem(COMPUTERS_KEY, JSON.stringify(list));
+}
+// Server registry (server.py /computers). `fetchFn` is fetch (or a stub). Never throws.
+export function pushComputers(fetchFn, comps) {
+  for (const c of comps) {
+    try {
+      Promise.resolve(fetchFn('/computers', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: c.code, server: c.server }),
+      })).catch(() => {});
+    } catch (_) { /* silent: localStorage stays the mirror */ }
+  }
+}
+// -> { found: true, server } | { found: false } | { error: true } (network/HTTP failure: NOT a wrong code)
+export async function remoteFindComputer(fetchFn, code) {
+  try {
+    const res = await fetchFn('/computers?code=' + encodeURIComponent(code));
+    if (!res.ok) return { error: true };
+    const j = await res.json();
+    if (j && j.found === true && Number.isInteger(j.server)) return { found: true, server: j.server };
+    return { found: false };
+  } catch (_) { return { error: true }; }
+}
 // Code entry: cycle one slot's character through LAPTOP_CODE_ALPHABET (dir +1 / -1, wraps).
 export function cycleCodeChar(ch, dir) {
   const n = LAPTOP_CODE_ALPHABET.length;
