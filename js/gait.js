@@ -48,3 +48,11 @@ export function crossedPlant(prev, cur, phases) {
   }
   return false;
 }
+
+// Contact-shadow look from foot height h above its planted height (m): maxLift = height at which the shadow is gone.
+// opacity 1 (planted) -> 0 (lifted), size 1 (planted, tight) -> 1+grow (lifted, soft). Smoothstep: continuous, no popping.
+export function contactShadow(h, maxLift, grow = 0.5) {
+  const t = maxLift > 0 ? Math.min(Math.max(h / maxLift, 0), 1) : 1;
+  const k = t * t * (3 - 2 * t);
+  return { opacity: 1 - k, size: 1 + grow * k };
+}
